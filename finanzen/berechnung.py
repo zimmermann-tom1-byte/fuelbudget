@@ -440,6 +440,18 @@ def _rund(x: float) -> float:
     return float(np.round(x + 0.0, 2))
 
 
+def _euro(x: float) -> float:
+    """Auf volle Euro runden, ,50 immer aufrunden (nicht wie round() zur geraden Zahl)."""
+    return float(np.floor(np.round(x + 0.0, 2) + 0.5))
+
+
+def raten_nach_einzahlung(einstand: float, einzahlung: float, rate: float) -> float | None:
+    """Wie viele Raten nach dieser Einzahlung im Topf liegen (z. B. 102 + 38 bei 70 € Rate -> 2)."""
+    if not rate or rate <= 0:
+        return None
+    return (float(einstand) + float(einzahlung)) / float(rate)
+
+
 def umbuchung(datum, von_konto, von_topf, nach_konto, nach_topf, betrag: float,
               beschreibung: str | None = None) -> list[dict]:
     """Zwei Gegenbuchungen mit gemeinsamer Gruppe. Gleiches Konto, anderer Topf
@@ -619,22 +631,26 @@ def einzahlung_vorschlag(f: pd.Series | dict, einstand: float, heute, prognose_m
     - ansparen, Rest-Topf: volle Rate, bis Rate x Intervall erreicht ist
     - ansparen, verrechnen (ESN): auf die naechste volle Rate auffuellen
       (5 € Rest aus der letzten Bestellung -> nur 24 € statt 29 €)
-    - budget (Kraftstoff): Monatsbetrag (ggf. FuelBudget-Prognose) - Rest im Topf"""
+    - budget (Kraftstoff): Monatsbetrag (ggf. FuelBudget-Prognose) - Rest im Topf
+
+    Der Vorschlag wird auf volle Euro gerundet (kaufmaennisch, z. B. 4,60 -> 5,
+    21,42 -> 21, 400,50 -> 401). Kleine Differenzen gleicht der Topf beim
+    naechsten Mal aus."""
     rate = pro_monat(f)
     if f["modus"] == "budget":
         betrag = prognose_monat if (f.get("prognose_fuelbudget") and prognose_monat) else rate
-        return _rund(max(betrag - einstand, 0.0))
+        return _euro(max(betrag - einstand, 0.0))
     if f["modus"] == "direkt":
         bis = monatsende(monatsende(heute) + pd.Timedelta(days=1))
         bedarf = float(f["betrag"]) * faelligkeiten_bis(f["naechste_faelligkeit"], 1, bis)
         if f["rest_regel"] == "rest_topf":
-            return _rund(bedarf) if einstand < 0.005 else _rund(max(bedarf - einstand, 0.0))
-        return _rund(max(bedarf - einstand, 0.0))
+            return _euro(bedarf) if einstand < 0.005 else _euro(max(bedarf - einstand, 0.0))
+        return _euro(max(bedarf - einstand, 0.0))
     voll = rate * int(f["intervall_monate"])
     if f["rest_regel"] == "verrechnen":
         ziel = min((np.floor(einstand / rate + 1e-6) + 1) * rate, voll) if rate > 0 else 0.0
-        return _rund(max(ziel - einstand, 0.0))
-    return _rund(min(rate, max(voll - einstand, 0.0)))
+        return _euro(max(ziel - einstand, 0.0))
+    return _euro(min(rate, max(voll - einstand, 0.0)))
 
 
 def zahlung_buchen(f: pd.Series | dict, betrag_ist: float, datum, topf_wert: float,
