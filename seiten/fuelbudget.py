@@ -274,7 +274,8 @@ with col2:
         delta=f"{ausgegeben_monat:.2f} € bisher + {prognostizierter_rest:.2f} € Prognose",
         delta_color="off",
         help=f"Ein typischer Monat nach aktueller Prognose ({modus_text}, {puffer_text}): "
-             f"{final_monthly_projection:.2f} €.",
+             f"{final_monthly_projection:.2f} €. Ohne Puffer: {base_forecast * 52 / 12:.2f} € – "
+             f"dieser Wert geht als Kraftstoff-Budget in die Fixkosten.",
     )
 
 with col3:

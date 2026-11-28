@@ -332,3 +332,12 @@ def test_raten_nach_einzahlung():
     assert b.raten_nach_einzahlung(102, 38, 70) == pytest.approx(2)     # KFZ: 2 von 3
     assert b.raten_nach_einzahlung(64, 16, 16) == pytest.approx(5)      # Zahnarzt: 5 von 6
     assert b.raten_nach_einzahlung(0, 0, 0) is None
+
+
+def test_monatsprognose_ohne_puffer():
+    import forecast
+    tage = pd.date_range("2026-06-01", "2026-11-27", freq="7D")
+    df = pd.DataFrame({"date": tage, "amount": 60.0})
+    p = forecast.monatsprognose(df, pd.Timestamp("2026-11-28"))
+    assert p["monat"] == pytest.approx(60.0 * 52 / 12, rel=0.02)
+    assert p["woche"] >= p["monat"] * 12 / 52 - 1e-9
