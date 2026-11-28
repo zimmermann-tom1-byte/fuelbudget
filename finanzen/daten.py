@@ -304,4 +304,30 @@ def alles_aktuell(heute) -> dict[str, pd.DataFrame]:
         if n:
             st.toast(f"{n} fällige Lastschrift(en) automatisch gebucht.", icon="🔁")
             d = alles()
+    marker = f"_kraftstoff_prognose_{pd.Timestamp(heute).date()}"
+    if not st.session_state.get(marker):
+        st.session_state[marker] = True
+        try:
+            if kraftstoff_budget_angleichen(d, heute):
+                d = alles()
+        except Exception as exc:
+            st.warning(f"Kraftstoff-Budget konnte nicht an FuelBudget angepasst werden: {fehlertext(exc)}")
     return d
+
+
+def kraftstoff_budget_angleichen(d: dict, heute) -> int:
+    """Setzt Betrag und Rate der mit FuelBudget verknuepften Fixkosten (Kraftstoff)
+    taeglich auf die aktuelle FuelBudget-Monatsprognose. Liefert die Zahl der
+    geaenderten Positionen."""
+    fix = d["fixkosten"]
+    if fix.empty or not fix["prognose_fuelbudget"].any():
+        return 0
+    monat = round(float(kraftstoff_prognose(heute).get("monat") or 0.0), 2)
+    if monat <= 0:
+        return 0
+    n = 0
+    for _, f in fix[fix["aktiv"] & fix["prognose_fuelbudget"]].iterrows():
+        if abs(float(f["betrag"]) - monat) >= 0.005 or abs(float(b.pro_monat(f)) - monat) >= 0.005:
+            aendern("fixkosten", f["id"], {"betrag": monat, "rate_monat": monat})
+            n += 1
+    return n
