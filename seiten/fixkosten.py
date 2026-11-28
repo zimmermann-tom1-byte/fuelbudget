@@ -86,7 +86,11 @@ if s.get("lohn_assistent") and not aktiv.empty:
                                                prognose["monat"] if prognose else None)
             hinweis = ""
             if f["modus"] == "ansparen":
-                hinweis = f"{f['raten']:.1f} von {f['intervall_monate']} Raten".replace(".", ",")
+                # Stand NACH dieser Einzahlung, z. B. KFZ 102 € + 38 € bei 70 € Rate -> "2 von 3 Raten"
+                raten = b.raten_nach_einzahlung(einstand.get(f["topf_id"], 0.0), vorschlag, f["pro_monat"])
+                raten_txt = "–" if raten is None else (f"{raten:.0f}" if abs(raten - round(raten)) < 0.05
+                                                         else f"{raten:.1f}".replace(".", ","))
+                hinweis = f"{raten_txt} von {f['intervall_monate']} Raten"
                 if vorschlag == 0:
                     hinweis += " · voll, wartet auf Rechnung"
                 elif f["rest_regel"] == "verrechnen" and abs(vorschlag - f["pro_monat"]) >= 0.005:

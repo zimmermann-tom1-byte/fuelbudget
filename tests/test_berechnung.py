@@ -268,7 +268,7 @@ def test_einzahlung_ansparen():
 
 def test_einzahlung_budget_mit_prognose():
     kraft = fixpos(name="Kraftstoff", betrag=450.0, modus="budget", rest_regel="verrechnen", prognose_fuelbudget=True)
-    assert b.einzahlung_vorschlag(kraft, 20.0, "2026-11-30", prognose_monat=370.83) == pytest.approx(350.83)
+    assert b.einzahlung_vorschlag(kraft, 20.0, "2026-11-30", prognose_monat=370.83) == 351
     assert b.einzahlung_vorschlag(kraft.to_dict() | {"prognose_fuelbudget": False}, 20.0, "2026-11-30") == 430
 
 
@@ -315,3 +315,20 @@ def test_einzahlungen_bis():
     assert b.einzahlungen_bis("2026-11-04", "2026-12-01") == 1
     assert b.einzahlungen_bis("2026-11-04", "2027-01-01") == 2
     assert b.einzahlungen_bis("2026-11-30", "2026-12-01") == 1
+
+
+def test_vorschlag_auf_volle_euro():
+    zzv = fixpos(name="ZZV", betrag=4.6, rate_monat=5.0)
+    assert b.einzahlung_vorschlag(zzv, 0.0, "2026-11-28") == 5
+    claude = fixpos(name="Claude", betrag=21.42, rate_monat=21.0, rest_regel="verrechnen")
+    assert b.einzahlung_vorschlag(claude, 0.0, "2026-11-28") == 21
+    miete = fixpos(name="Miete", betrag=400.5, rate_monat=400.5)
+    assert b.einzahlung_vorschlag(miete, 0.0, "2026-11-28") == 401
+    icloud = fixpos(name="iCloud", betrag=0.99, rate_monat=1.0, rest_regel="verrechnen")
+    assert b.einzahlung_vorschlag(icloud, 0.0, "2026-11-28") == 1
+
+
+def test_raten_nach_einzahlung():
+    assert b.raten_nach_einzahlung(102, 38, 70) == pytest.approx(2)     # KFZ: 2 von 3
+    assert b.raten_nach_einzahlung(64, 16, 16) == pytest.approx(5)      # Zahnarzt: 5 von 6
+    assert b.raten_nach_einzahlung(0, 0, 0) is None
