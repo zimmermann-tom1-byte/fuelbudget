@@ -60,14 +60,14 @@ TOPF_ARTEN = {
 
 STUFEN = {  # Reihenfolge = von "sofort verfuegbar" bis "gebunden"
     "frei": "Frei verfügbar",
-    "fixkosten": "Fixkosten reserviert",
+    "fixkosten": "Verplant (Fixkosten & Budgets)",
     "ruecklage": "Rücklagen & Puffer",
     "langfristig": "Langfristig (nur im Notfall)",
     "verbindlichkeit": "Für Verbindlichkeiten",
 }
 STUFE_ERKLAERUNG = {
     "frei": "Kann ausgegeben werden, ohne dass ein Plan wackelt.",
-    "fixkosten": "Für regelmäßige Kosten zurückgelegt (monatlich und alle paar Monate).",
+    "fixkosten": "Für regelmäßige Kosten und Monatsbudgets zurückgelegt (Fixkosten, Kraftstoff, Essen …).",
     "ruecklage": "Zweckgebunden, aber kurzfristig erreichbar (Auto, Strafzettel, Notgroschen).",
     "langfristig": "Angelegt und gedanklich abgeschrieben, nur im absoluten Notfall.",
     "verbindlichkeit": "Liegt für eine Schuld bereit (z. B. Geldbuße).",
@@ -100,9 +100,11 @@ RISIKO_STUFEN = {
     5: "5 – Ohne Sicherung (z. B. P2P)",
 }
 
+# Jede Kategorie gehoert genau einer Sparte (siehe finanzen/sparten.py). Ein
+# "Sonstiges" gibt es bewusst nicht: Jeder Euro soll einer Sparte zugeordnet sein.
 AUSGABE_KATEGORIEN = [
-    "Lebensmittel", "Freizeit", "Auto", "Wohnen", "Abos & Verträge", "Versicherungen",
-    "Gesundheit", "Kleidung", "Bildung", "Geschenke", "Investment", "Sonstiges",
+    "Essen", "Freizeit", "Auto", "Wohnen", "Abos & Verträge", "Mitgliedschaften", "Versicherungen",
+    "Gesundheit & Pflege", "Kleidung", "Bildung", "Geschenke", "Verbindlichkeiten", "Investment",
 ]
 EINNAHME_KATEGORIEN = ["Gehalt", "Zinsen & Dividenden", "Erstattung", "Verkauf", "Sonstiges"]
 
@@ -547,7 +549,7 @@ REST_REGELN = {
 def fixkosten_normalisieren(df: pd.DataFrame) -> pd.DataFrame:
     spalten = ["id", "name", "betrag", "intervall_monate", "naechste_faelligkeit", "konto_id", "kategorie",
                "aktiv", "notiz", "topf_id", "modus", "rate_monat", "rest_regel", "rest_topf_id",
-               "auto_abbuchen", "prognose_fuelbudget"]
+               "auto_abbuchen", "prognose_fuelbudget", "prognose_eigen"]
     if df is None or df.empty:
         return pd.DataFrame({c: pd.Series(dtype="object") for c in spalten})
     df = df.copy()
@@ -561,7 +563,7 @@ def fixkosten_normalisieren(df: pd.DataFrame) -> pd.DataFrame:
     df["naechste_faelligkeit"] = pd.to_datetime(df["naechste_faelligkeit"]).dt.normalize()
     df["modus"] = df["modus"].fillna("direkt")
     df["rest_regel"] = df["rest_regel"].fillna("rest_topf")
-    for c, d in (("aktiv", True), ("auto_abbuchen", False), ("prognose_fuelbudget", False)):
+    for c, d in (("aktiv", True), ("auto_abbuchen", False), ("prognose_fuelbudget", False), ("prognose_eigen", False)):
         df[c] = df[c].fillna(d).astype(bool)
     return df.sort_values("naechste_faelligkeit").reset_index(drop=True)
 
@@ -631,14 +633,15 @@ def einzahlung_vorschlag(f: pd.Series | dict, einstand: float, heute, prognose_m
     - ansparen, Rest-Topf: volle Rate, bis Rate x Intervall erreicht ist
     - ansparen, verrechnen (ESN): auf die naechste volle Rate auffuellen
       (5 € Rest aus der letzten Bestellung -> nur 24 € statt 29 €)
-    - budget (Kraftstoff): Monatsbetrag (ggf. FuelBudget-Prognose) - Rest im Topf
+    - budget (Kraftstoff, Essen, Freizeit): Monatsbetrag (ggf. Prognose) - Rest im Topf
 
     Der Vorschlag wird auf volle Euro gerundet (kaufmaennisch, z. B. 4,60 -> 5,
     21,42 -> 21, 400,50 -> 401). Kleine Differenzen gleicht der Topf beim
     naechsten Mal aus."""
     rate = pro_monat(f)
     if f["modus"] == "budget":
-        betrag = prognose_monat if (f.get("prognose_fuelbudget") and prognose_monat) else rate
+        mit_prognose = f.get("prognose_fuelbudget") or f.get("prognose_eigen")
+        betrag = prognose_monat if (mit_prognose and prognose_monat) else rate
         return _euro(max(betrag - einstand, 0.0))
     if f["modus"] == "direkt":
         bis = monatsende(monatsende(heute) + pd.Timedelta(days=1))

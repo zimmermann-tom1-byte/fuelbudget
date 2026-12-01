@@ -247,6 +247,58 @@ def auto_select(weekly: pd.Series, min_train: int = AUTO_MIN_TRAIN,
     }
 
 
+UEBERGANG_MIN_WOCHEN = 4   # ab hier ersetzt der Durchschnitt den Startwert
+UEBERGANG_PUFFER = 15      # Puffer in der Uebergangsphase (noch keine Fehlerhistorie)
+
+
+def wochen_ab(df: pd.DataFrame, today: pd.Timestamp, ab=None) -> pd.Series:
+    """Wochensummen wie weekly_amounts, aber auf Wunsch ab einem festen Datum
+    (Strukturbruch, z. B. Umzug): Aeltere Ausgaben zaehlen nicht, und Wochen ab
+    `ab` ohne Ausgabe zaehlen als 0 - auch vor der ersten Ausgabe."""
+    if ab is not None and not pd.isna(ab):
+        ab = pd.Timestamp(ab).normalize()
+        df = df[df["date"] >= ab]
+        start = week_start(pd.Series([ab])).iloc[0]
+        anker = pd.DataFrame({"date": [start], "amount": [0.0]})
+        df = pd.concat([anker, df[["date", "amount"]]], ignore_index=True)
+    return weekly_amounts(df, today)
+
+
+def ausgaben_prognose(df: pd.DataFrame, today: pd.Timestamp, startwert_monat: float | None = None,
+                      ab=None) -> dict:
+    """Prognose fuer Alltagsausgaben (DailyBudget) nach dem FuelBudget-Prinzip.
+
+    Gerechnet wird auf Wochensummen (viele kleine Einkaeufe und ein grosser
+    Wocheneinkauf sind einzeln nicht vergleichbar, ihre Wochensumme schon).
+    Drei Phasen, je nachdem wie viele abgeschlossene Wochen seit `ab` vorliegen:
+    - weniger als 4: Startwert (vom Nutzer gesetzt), keine Statistik
+    - 4 bis 11: Uebergang - Durchschnitt aller Wochen + 15 % Puffer
+    - ab 12: Automatik wie in FuelBudget (Backtesting, Puffer aus Fehlern)
+    df: Spalten date, amount (positiv). Liefert u. a. monat (ohne Puffer, Basis
+    fuers Budget), woche (inkl. Puffer), phase, label, auto, weekly, basis, trend."""
+    weekly = wochen_ab(df, today, ab)
+    basis = complete_weeks(weekly, today)
+    n = len(basis)
+    ergebnis = {"weekly": weekly, "basis": basis, "auto": None, "n_wochen": n, "trend": pd.Series(dtype=float)}
+    if n < UEBERGANG_MIN_WOCHEN:
+        monat = float(startwert_monat or 0.0)
+        return {**ergebnis, "phase": "start", "monat": monat, "woche": monat * 12 / 52, "puffer": 0,
+                "basis_woche": monat * 12 / 52,
+                "label": f"Startwert (erst {n} von {UEBERGANG_MIN_WOCHEN} Wochen Daten)"}
+    auto = auto_select(basis)
+    if auto is None:
+        mode, window, k, puffer = "SMA", None, None, UEBERGANG_PUFFER
+        phase, label = "uebergang", f"Übergang: Durchschnitt aus {n} Wochen"
+    else:
+        mode, window, k, puffer = auto["mode"], auto["window"], auto["k"], auto["puffer"]
+        phase, label = "auto", f"Auto: {auto['label']}"
+    trend = forecast_trend(basis, mode, window, k or 0.15)
+    basis_woche = float(trend.iloc[-1]) if not trend.empty else 0.0
+    return {**ergebnis, "phase": phase, "auto": auto, "trend": trend, "puffer": puffer,
+            "basis_woche": basis_woche, "woche": basis_woche * (1 + puffer / 100.0),
+            "monat": basis_woche * 52 / 12, "label": label}
+
+
 def monatsprognose(df: pd.DataFrame, today: pd.Timestamp) -> dict:
     """Erwartete Spritkosten fuer einen typischen Monat (Basis fuers Kraftstoff-Budget).
 

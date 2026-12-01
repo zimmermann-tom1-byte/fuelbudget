@@ -1,12 +1,14 @@
 """Einstieg: Anmeldung, Seitenleiste und Navigation.
 
-Die eigentlichen Seiten liegen in seiten/:
-- fuelbudget.py      Spritkosten, Verbrauch, Oelwechsel (fuer alle Nutzer)
-- vermoegen.py       Finanzuebersicht (nur fuer freigeschaltete Nutzer, mit 2FA)
-- buchungen.py       Buchungen, Umbuchungen, Kontoabgleich
-- fixkosten.py       Regelmaessige Fixkosten, Soll/Ist, Faelligkeiten
-- depot.py           Woechentliche Depot-Performance -> erwartete Rendite
-- verwaltung.py      Konten, Toepfe, Startbestand, Zinssaetze, Verbindlichkeiten, Verknuepfungen
+Aufbau wie ein Konzern: DailyFinance ist die Holding (Ueberblick, Kapital
+verteilen, Abgleich, Stammdaten – keine Ausgaben). Die Sparten handeln:
+- fuelbudget.py   FuelBudget: Spritkosten, Verbrauch, Oelwechsel, Autokosten (fuer alle Nutzer)
+- dailybudget.py  DailyBudget: Essen und Freizeit mit Prognose
+- fixkosten.py    Fixkosten nach Kategorie, Ratenzaehler, Faelligkeiten
+- depot.py        Vermoegen nach Klasse, Depot-Rendite
+- kleidung.py, bildung.py, geschenke.py
+Holding-Seiten: vermoegen.py (Uebersicht), kapital.py (Lohn verteilen),
+buchungen.py (Einnahmen, Umbuchungen, Abgleich), verwaltung.py (Konten & Toepfe).
 """
 
 import importlib
@@ -15,13 +17,13 @@ import streamlit as st
 
 import anmeldung
 import forecast
-from finanzen import berechnung, daten, zwei_faktor
+from finanzen import autokosten, berechnung, daten, prognose_ui, sparte_ui, sparten, zwei_faktor
 
 # Streamlit Cloud laedt nach einem git-Update nur app.py neu; bereits
 # importierte Hilfsmodule bleiben sonst in alter Version im Speicher
 # (-> ImportError bei neuen Funktionen). Reload kostet praktisch nichts.
 # Reihenfolge: erst Module ohne Abhaengigkeiten, dann die, die sie nutzen.
-for _modul in (forecast, anmeldung, berechnung, daten, zwei_faktor):
+for _modul in (forecast, anmeldung, berechnung, sparten, daten, zwei_faktor, prognose_ui, sparte_ui, autokosten):
     importlib.reload(_modul)
 
 # --- PAGE CONFIGURATION (muss der erste Streamlit-Aufruf sein) ---
@@ -60,14 +62,21 @@ fuelbudget = st.Page("seiten/fuelbudget.py", title="FuelBudget", icon="⛽", url
 
 if anmeldung.finanzen_freigeschaltet():
     seiten = {
-        "Finanzen": [
-            st.Page("seiten/vermoegen.py", title="Vermögen", icon="💶", url_path="vermoegen", default=True),
-            st.Page("seiten/buchungen.py", title="Buchungen", icon="🧾", url_path="buchungen"),
-            st.Page("seiten/fixkosten.py", title="Fixkosten", icon="📆", url_path="fixkosten"),
-            st.Page("seiten/depot.py", title="Depot-Rendite", icon="📈", url_path="depot"),
+        "🏛️ DailyFinance (Holding)": [
+            st.Page("seiten/vermoegen.py", title="Übersicht", icon="🏛️", url_path="vermoegen", default=True),
+            st.Page("seiten/kapital.py", title="Kapital verteilen", icon="💶", url_path="kapital"),
+            st.Page("seiten/buchungen.py", title="Buchungen & Abgleich", icon="🧾", url_path="buchungen"),
             st.Page("seiten/verwaltung.py", title="Konten & Töpfe", icon="🗂️", url_path="verwaltung"),
         ],
-        "Auto": [fuelbudget],
+        "Sparten": [
+            fuelbudget,
+            st.Page("seiten/dailybudget.py", title="DailyBudget", icon="🍽️", url_path="dailybudget"),
+            st.Page("seiten/fixkosten.py", title="Fixkosten", icon="📆", url_path="fixkosten"),
+            st.Page("seiten/depot.py", title="Vermögen", icon="📈", url_path="depot"),
+            st.Page("seiten/kleidung.py", title="Kleidung", icon="👕", url_path="kleidung"),
+            st.Page("seiten/bildung.py", title="Bildung", icon="📚", url_path="bildung"),
+            st.Page("seiten/geschenke.py", title="Geschenke", icon="🎁", url_path="geschenke"),
+        ],
     }
 else:
     # Ohne Freischaltung sieht man nur FuelBudget, wie bisher.

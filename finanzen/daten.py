@@ -35,14 +35,14 @@ _SPALTEN = {
                "sortierung", "aktiv", "notiz", "stufe", "abgleich_gruppe", "bewertung", "wkn",
                "ertrag_ausgezahlt"],
     "toepfe": ["id", "name", "art", "zielbetrag", "sparrate_monat", "sortierung", "aktiv", "notiz",
-               "konto_id", "stufe"],
+               "konto_id", "stufe", "sparte", "vermoegen_klasse", "notfall_rang", "auto_kosten", "prognose_ab"],
     "zinssaetze": ["id", "konto_id", "gueltig_ab", "satz_pa", "notiz"],
     "verbindlichkeiten": ["id", "name", "betrag_gesamt", "rate_monat", "topf_id", "erledigt", "notiz"],
     "buchungen": ["id", "datum", "konto_id", "topf_id", "betrag", "typ", "kategorie",
                   "beschreibung", "gruppe", "verbindlichkeit_id", "erstellt_am", "tank_id", "anteile"],
     "fixkosten": ["id", "name", "betrag", "intervall_monate", "naechste_faelligkeit", "konto_id",
                   "kategorie", "aktiv", "notiz", "topf_id", "modus", "rate_monat", "rest_regel",
-                  "rest_topf_id", "auto_abbuchen", "prognose_fuelbudget"],
+                  "rest_topf_id", "auto_abbuchen", "prognose_fuelbudget", "prognose_eigen"],
     "depot_wochen": ["id", "konto_id", "datum", "performance_pct", "depotwert", "notiz"],
     "kurse": ["id", "konto_id", "datum", "kurs", "wert", "notiz"],
 }
@@ -85,8 +85,11 @@ def laden(name: str) -> pd.DataFrame:
         df["bewertung"] = df["bewertung"].fillna("saldo")
         df["ertrag_ausgezahlt"] = df["ertrag_ausgezahlt"].fillna(False).astype(bool)
     if name == "toepfe":
-        for col in ("zielbetrag", "sparrate_monat"):
+        for col in ("zielbetrag", "sparrate_monat", "notfall_rang"):
             df[col] = pd.to_numeric(df[col], errors="coerce")
+        df["auto_kosten"] = df["auto_kosten"].fillna(False).astype(bool)
+        df["sparte"] = df["sparte"].where(df["sparte"].notna(), None)
+        df["prognose_ab"] = pd.to_datetime(df["prognose_ab"], errors="coerce")
     if name == "verbindlichkeiten":
         df["erledigt"] = df["erledigt"].fillna(False).astype(bool)
     if name == "zinssaetze":
@@ -140,13 +143,15 @@ def einfuegen_oder_ersetzen(name: str, zeile: dict, konflikt: str) -> None:
 
 def konto_anlegen(werte: dict, erster_topf: dict) -> str:
     konto = einfuegen("konten", werte)[0]
-    topf = einfuegen("toepfe", {"art": b.STUFE_TOPF_ART[erster_topf["stufe"]], **erster_topf,
+    topf = einfuegen("toepfe", {"art": b.STUFE_TOPF_ART[erster_topf["stufe"]], "sparte": "holding", **erster_topf,
                                 "konto_id": konto["id"]})[0]
     aendern("konten", konto["id"], {"standard_topf_id": topf["id"]})
     return konto["id"]
 
 
 def topf_anlegen(werte: dict) -> str:
+    """Neuer Topf. Ohne Angabe gehoert er der Holding (sparte="holding")."""
+    werte = {"sparte": "holding", **werte}
     return einfuegen("toepfe", {"art": b.STUFE_TOPF_ART[werte["stufe"]], **werte})[0]["id"]
 
 
@@ -312,7 +317,58 @@ def alles_aktuell(heute) -> dict[str, pd.DataFrame]:
                 d = alles()
         except Exception as exc:
             st.warning(f"Kraftstoff-Budget konnte nicht an FuelBudget angepasst werden: {fehlertext(exc)}")
+        try:
+            if eigene_budgets_angleichen(d, heute):
+                d = alles()
+        except Exception as exc:
+            st.warning(f"DailyBudget-Budgets konnten nicht an die Prognose angepasst werden: {fehlertext(exc)}")
     return d
+
+
+# --- DailyBudget: Prognose aus den eigenen Ausgaben eines Topfes --------------------------
+
+def eigene_prognose(d: dict, f: pd.Series | dict, heute) -> dict:
+    """Prognose fuer eine Budget-Position mit prognose_eigen (Essen, Freizeit):
+    aus den Ausgaben ihres Topfes ab dessen prognose_ab (Strukturbruch).
+    Vorher gilt der Betrag der Position als Startwert."""
+    import forecast
+    from finanzen import sparten
+    toepfe = d["toepfe"].set_index("id")
+    ab = toepfe.at[f["topf_id"], "prognose_ab"] if f["topf_id"] in toepfe.index else None
+    df = sparten.topf_ausgaben(d["buchungen"], f["topf_id"], ab)
+    start = float(f["betrag"]) if f.get("betrag") is not None else None
+    return forecast.ausgaben_prognose(df, pd.Timestamp(heute), start, ab)
+
+
+def prognose_monat_fuer(d: dict, f: pd.Series | dict, heute, kraftstoff: dict | None = None) -> float | None:
+    """Monatsprognose einer Budget-Position: FuelBudget bzw. eigene Ausgaben."""
+    if f.get("prognose_fuelbudget"):
+        return (kraftstoff or kraftstoff_prognose(heute)).get("monat")
+    if f.get("prognose_eigen"):
+        p = eigene_prognose(d, f, heute)
+        return p["monat"] if p["phase"] != "start" else None
+    return None
+
+
+def eigene_budgets_angleichen(d: dict, heute) -> int:
+    """Wie kraftstoff_budget_angleichen, fuer DailyBudget: Sobald genug Wochen
+    vorliegen, folgt der Monatsbetrag der Prognose. In der Startphase bleibt
+    der vom Nutzer gesetzte Startwert stehen."""
+    fix = d["fixkosten"]
+    if fix.empty or not fix["prognose_eigen"].any():
+        return 0
+    n = 0
+    for _, f in fix[fix["aktiv"] & fix["prognose_eigen"]].iterrows():
+        if not isinstance(f["topf_id"], str):
+            continue
+        p = eigene_prognose(d, f, heute)
+        if p["phase"] == "start":
+            continue
+        monat = round(float(p["monat"]), 2)
+        if monat > 0 and (abs(float(f["betrag"]) - monat) >= 0.005 or abs(float(b.pro_monat(f)) - monat) >= 0.005):
+            aendern("fixkosten", f["id"], {"betrag": monat, "rate_monat": monat})
+            n += 1
+    return n
 
 
 def kraftstoff_budget_angleichen(d: dict, heute) -> int:
