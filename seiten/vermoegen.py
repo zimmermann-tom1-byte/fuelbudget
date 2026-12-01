@@ -1,4 +1,6 @@
-"""Startseite der Finanzuebersicht: Vermoegen nach Stufen, Ertraege, Verlauf."""
+"""Holding DailyFinance – Startseite: Gesamtvermoegen, Sparten auf einen Blick,
+Vermoegen nach Klasse, Notfall-Reihenfolge, Stufen, Ertraege, Verlauf.
+Nur Ansicht; gehandelt wird in den Sparten."""
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -8,7 +10,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from finanzen import berechnung as b
-from finanzen import daten, zwei_faktor
+from finanzen import daten, sparte_ui, sparten, zwei_faktor
 
 zwei_faktor.sicherstellen()
 
@@ -19,7 +21,8 @@ eur = b.eur
 d = daten.alles_aktuell(heute)
 konten, toepfe = d["konten"], d["toepfe"]
 
-st.title("Vermögen 💶")
+st.title("DailyFinance 🏛️")
+st.caption("Die Holding: Hier siehst du alle Sparten und verwaltest das Kapital. Gehandelt wird in den Sparten.")
 
 # --- DATENPRUEFUNG: Buchungen vor dem Startbestand zaehlen doppelt ---------------
 falsch = b.vor_startbestand(d["buchungen"])
@@ -61,6 +64,36 @@ c4.metric("Ausgezahltes Einkommen / Monat", eur(u.ausgezahlt_tag_prognose * 365 
           delta=f"{eur(u.ausgezahlt_tag_prognose, 3)} / Tag", delta_color="off",
           help="Nur Erträge, die tatsächlich ausgezahlt werden (Tagesgeld, Monefit, Dividenden), nach heutigem "
                "Bestand. Buchgewinne der Geldmarktfonds sind nicht enthalten.")
+
+# --- SPARTEN AUF EINEN BLICK ------------------------------------------------------
+st.markdown("### Sparten")
+ts_all = u.toepfe.copy()
+ts_all["sparte"] = ts_all["topf_id"].map(dict(zip(toepfe["id"], toepfe["sparte"])))
+monat_start = heute.replace(day=1)
+SEITEN = {"fuel": "seiten/fuelbudget.py", "daily": "seiten/dailybudget.py", "fixkosten": "seiten/fixkosten.py",
+          "vermoegen": "seiten/depot.py", "kleidung": "seiten/kleidung.py", "bildung": "seiten/bildung.py",
+          "geschenke": "seiten/geschenke.py"}
+kacheln = [sp for sp in sparten.SPARTEN_REIHENFOLGE if sp != "holding"]
+for start in range(0, len(kacheln), 4):
+    for spalte, sp in zip(st.columns(4), kacheln[start:start + 4]):
+        info = sparten.SPARTEN[sp]
+        bestand = float(ts_all.loc[ts_all["sparte"] == sp, "wert"].sum())
+        ausg = float(-sparten.ausgaben_sparte(d["buchungen"], sp, monat_start, heute)["betrag"].sum())
+        with spalte.container(border=True):
+            st.metric(f"{info['icon']} {info['name']}", eur(bestand), help=info["text"],
+                      delta=(f"{eur(ausg)} ausgegeben im {heute:%m/%Y}" if sp != "vermoegen" else None),
+                      delta_color="off")
+            st.page_link(SEITEN[sp], label="Öffnen", icon="↗️")
+holding = float(ts_all.loc[ts_all["sparte"] == "holding", "wert"].sum())
+ohne = float(ts_all.loc[ts_all["sparte"].isna(), "wert"].sum())
+st.caption(f"🏛️ Bei der Holding (Liquidität): **{eur(holding)}**"
+           + (f" · ohne Sparte: {eur(ohne)}" if abs(ohne) > 0.005 else ""))
+
+# --- VERMOEGEN NACH KLASSE & NOTFALL ----------------------------------------------
+st.markdown("### Vermögen nach Klasse")
+sparte_ui.vermoegen_klassen_anzeige(u, toepfe)
+with st.expander("🚨 Notfall-Reihenfolge – was wäre in welcher Stufe verfügbar?"):
+    sparte_ui.notfall_anzeige(u, toepfe)
 
 # --- STUFEN ---------------------------------------------------------------------
 st.markdown("### Wie verfügbar ist dein Geld?")

@@ -8,6 +8,7 @@ import uuid
 from datetime import date
 from pathlib import Path
 
+import pandas  # noqa: F401  (vor dem Datums-Patch laden, sonst stolpert pandas beim Import)
 import pytest
 
 from tests import stub_streamlit
@@ -128,8 +129,19 @@ class FakeClient:
         return FakeQuery(self.db, name)
 
 
+HEUTE = (2026, 11, 5)  # feste "heute" fuer alle Seiten: Tests sollen nicht vom Kalender abhaengen
+
+
+class _FesterTag(__import__("datetime").datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(*HEUTE, 12, 0, tzinfo=tz)
+
+
 @pytest.fixture
 def umgebung(monkeypatch):
+    import datetime as _dt
+    monkeypatch.setattr(_dt, "datetime", _FesterTag)
     st = stub_streamlit.installieren()
     sb = types.ModuleType("supabase")
     sb.create_client = lambda *a, **k: None
@@ -164,9 +176,12 @@ def beispieldaten(db):
                 "stufe": stufe, "abgleich_gruppe": None, "bewertung": bewertung, "wkn": None,
                 "ertrag_ausgezahlt": ausgezahlt}
 
-    def topf(tid, name, kid, stufe="fixkosten", ziel=None):
+    def topf(tid, name, kid, stufe="fixkosten", ziel=None, sparte="fixkosten", klasse=None, rang=None, auto=False,
+             ab=None):
         return {"id": tid, "user_id": UID, "name": name, "art": "ruecklage", "zielbetrag": ziel,
-                "sparrate_monat": None, "sortierung": 0, "aktiv": True, "notiz": None, "konto_id": kid, "stufe": stufe}
+                "sparrate_monat": None, "sortierung": 0, "aktiv": True, "notiz": None, "konto_id": kid, "stufe": stufe,
+                "sparte": sparte, "vermoegen_klasse": klasse, "notfall_rang": rang, "auto_kosten": auto,
+                "prognose_ab": ab}
 
     db["fin_konten"] = [
         konto("lohn", "Volksbank Girokonto", "giro", "keine", std="t_lohn"),
@@ -179,16 +194,20 @@ def beispieldaten(db):
         konto("tr", "Trade Republic Depot", "depot", "markt", std="t_tr", stufe="langfristig"),
     ]
     db["fin_toepfe"] = [
-        topf("t_lohn", "Lohneingang", "lohn", "frei"),
+        topf("t_lohn", "Lohneingang", "lohn", "frei", sparte="holding", rang=1),
         topf("t_marge", "Sicherheitsmarge", "vb"), topf("t_gym", "Gym", "vb"), topf("t_zzv", "ZZV", "vb"),
         topf("t_congstar", "Congstar + Spotify", "vb"),
-        topf("t_kraft", "Kraftstoff", "aus"), topf("t_claude", "Claude", "aus"),
-        topf("t_reserve", "Notreserve", "bar", "langfristig"), topf("t_friseur", "Friseur", "bar"),
-        topf("t_kfz", "KFZ-Versicherung", "dbx"), topf("t_esn", "ESN", "dbx"), topf("t_zahn", "Zahnarzt", "dbx"),
+        topf("t_kraft", "Kraftstoff", "aus", sparte="fuel"), topf("t_claude", "Claude", "aus"),
+        topf("t_essen", "Essen", "aus", sparte="daily", ab="2026-09-07"),
+        topf("t_kleidung", "Kleidung", "aus", sparte="kleidung"),
+        topf("t_reserve", "Notreserve", "bar", "langfristig", sparte="vermoegen", klasse="krise"),
+        topf("t_friseur", "Friseur", "bar"),
+        topf("t_kfz", "KFZ-Versicherung", "dbx", auto=True), topf("t_esn", "ESN", "dbx"), topf("t_zahn", "Zahnarzt", "dbx"),
         topf("t_ueb", "Überschuss & Zinsen", "dbx"),
-        topf("t_busse", "Geldbuße", "lyx", "verbindlichkeit"), topf("t_straf", "Strafzettelrücklage", "lyx", "ruecklage"),
-        topf("t_auto", "Autorücklagen", "bbva", "ruecklage", "2000"),
-        topf("t_tr", "Altersvorsorge", "tr", "langfristig"),
+        topf("t_busse", "Geldbuße", "lyx", "verbindlichkeit", sparte="holding"),
+        topf("t_straf", "Strafzettelrücklage", "lyx", "ruecklage", sparte="holding", rang=3),
+        topf("t_auto", "Autorücklagen", "bbva", "ruecklage", "2000", sparte="fuel"),
+        topf("t_tr", "Altersvorsorge", "tr", "langfristig", sparte="vermoegen", klasse="wachstum", rang=8),
     ]
     db["fin_zinssaetze"] = [
         {"id": f"z{i}", "user_id": UID, "konto_id": k, "gueltig_ab": "2026-11-01", "satz_pa": s, "notiz": None}
@@ -219,7 +238,8 @@ def beispieldaten(db):
         bu(konto_id="lyx", topf_id="t_straf", betrag="100.01", anteile="0.90818162"),
         bu(konto_id="bbva", topf_id="t_auto", betrag="1598.75"),
         bu(konto_id="tr", topf_id="t_tr", betrag="4144"),
-    ]
+    ] + [bu(konto_id="aus", topf_id="t_essen", betrag=str(-x), typ="ausgabe", kategorie="Essen", datum=str(dt.date()))
+         for dt, x in zip(__import__("pandas").date_range("2026-11-01", periods=20, freq="3D"), [12.5, 30.1] * 10)]
     anteile_dbx = (102 + 5 + 64) / ek_dbx
     db["fin_kurse"] = [
         {"id": "k1", "user_id": UID, "konto_id": "dbx", "datum": "2026-11-01", "kurs": str(ek_dbx), "wert": None, "notiz": None},
@@ -227,11 +247,11 @@ def beispieldaten(db):
     ]
 
     def fx(fid, name, betrag, topf_id, konto_id, modus="direkt", intervall=1, rate=None, faellig="2027-03-01",
-           regel="rest_topf", rest=None, auto=False, prog=False):
+           regel="rest_topf", rest=None, auto=False, prog=False, eigen=False, kategorie="Abos & Verträge"):
         return {"id": fid, "user_id": UID, "name": name, "betrag": str(betrag), "intervall_monate": intervall,
-                "naechste_faelligkeit": faellig, "konto_id": konto_id, "kategorie": "Abos & Verträge", "aktiv": True,
+                "naechste_faelligkeit": faellig, "konto_id": konto_id, "kategorie": kategorie, "aktiv": True,
                 "notiz": None, "topf_id": topf_id, "modus": modus, "rate_monat": rate, "rest_regel": regel,
-                "rest_topf_id": rest, "auto_abbuchen": auto, "prognose_fuelbudget": prog}
+                "rest_topf_id": rest, "auto_abbuchen": auto, "prognose_fuelbudget": prog, "prognose_eigen": eigen}
     db["fin_fixkosten"] = [
         fx("f_gym", "Gym", 30, "t_gym", "vb", faellig="2026-12-01", rest="t_marge", auto=True),
         fx("f_zzv", "ZZV", 5, "t_zzv", "vb", faellig="2026-11-20", rest="t_marge"),
@@ -245,6 +265,8 @@ def beispieldaten(db):
            regel="verrechnen", rest="t_ueb"),
         fx("f_zahn", "Zahnarzt", 96, "t_zahn", "dbx", modus="ansparen", intervall=6, rate=16, faellig="2026-12-01",
            rest="t_ueb"),
+        fx("f_essen", "Essen", 235, "t_essen", "aus", modus="budget", regel="verrechnen", eigen=True,
+           kategorie="Essen"),
     ]
     db["fin_einstellungen"] = [{"user_id": UID, "tank_topf_id": "t_kraft", "lohn_topf_id": "t_lohn",
                                 "lohn_assistent_seit": None, "tank_konto_id": None}]
@@ -260,7 +282,8 @@ def beispieldaten(db):
     return anteile_dbx
 
 
-SEITEN = ["vermoegen.py", "buchungen.py", "verwaltung.py", "fixkosten.py", "depot.py"]
+SEITEN = ["vermoegen.py", "buchungen.py", "verwaltung.py", "fixkosten.py", "depot.py", "kapital.py",
+          "dailybudget.py", "kleidung.py", "bildung.py", "geschenke.py"]
 
 
 @pytest.mark.parametrize("seite", SEITEN)
@@ -299,14 +322,48 @@ def _text_im_log(st, teil):
     return any(teil in str(a) for a, _ in st.LOG)
 
 
-def test_ausgabe_auf_topf_bucht_konto_mit(umgebung):
+def test_holding_bucht_keine_ausgaben(umgebung):
+    """Ausgaben gibt es nur in den Sparten; die Holding kennt nur Einnahme und Tilgung."""
     beispieldaten(umgebung.db)
     st = umgebung.st
     st.SUBMIT.add("einnahme_ausgabe_form")
-    st.WERTE.update({"ea_topf": "t_auto", "Betrag (€)": 12.5, "Kategorie": "Auto"})
+    st.WERTE.update({"buchung_richtung": "Tilgung", "ea_topf": "t_busse", "Betrag (€)": 200.0})
+    assert ausfuehren("buchungen.py") == "fertig"      # ohne Verbindlichkeit: Fehler statt Buchung
+    assert not _alle_inserts(umgebung.db, "fin_buchungen")
+    st.WERTE["Tilgt Verbindlichkeit"] = "v1"
     assert ausfuehren("buchungen.py") == "Rerun"
     z = _letzter_insert(umgebung.db, "fin_buchungen")[0]
-    assert (z["betrag"], z["konto_id"], z["topf_id"], z.get("anteile")) == (-12.5, "bbva", "t_auto", None)
+    assert (z["betrag"], z["topf_id"], z["kategorie"], z["verbindlichkeit_id"]) == (-200, "t_busse", "Verbindlichkeiten", "v1")
+
+
+def test_kleidung_bucht_und_finanziert_aus_holding(umgebung):
+    beispieldaten(umgebung.db)
+    st = umgebung.st
+    st.SUBMIT.add("ausgabe_kleidung")
+    st.WERTE.update({"kleidung_betrag": 40.0, "kleidung_text": "Unterwäsche", "kleidung_quelle": "t_lohn"})
+    assert ausfuehren("kleidung.py") == "Rerun"
+    zeilen = _letzter_insert(umgebung.db, "fin_buchungen")
+    um = {z["topf_id"]: z["betrag"] for z in zeilen if z["typ"] == "umbuchung"}
+    assert um == {"t_lohn": -40, "t_kleidung": 40}
+    aus = [z for z in zeilen if z["typ"] == "ausgabe"][0]
+    assert (aus["topf_id"], aus["konto_id"], aus["betrag"], aus["kategorie"]) == ("t_kleidung", "aus", -40, "Kleidung")
+
+
+def test_dailybudget_bucht_nur_eigenen_topf(umgebung):
+    beispieldaten(umgebung.db)
+    st = umgebung.st
+    st.SUBMIT.add("ausgabe_daily_t_essen")
+    st.WERTE.update({"daily_t_essen_betrag": 3.9, "daily_t_essen_text": "Mensa"})
+    assert ausfuehren("dailybudget.py") == "Rerun"
+    z = _letzter_insert(umgebung.db, "fin_buchungen")
+    assert len(z) == 1 and (z[0]["topf_id"], z[0]["kategorie"], z[0]["betrag"]) == ("t_essen", "Essen", -3.9)
+
+
+def test_fixkosten_zeigt_nur_eigene_sparte(umgebung):
+    beispieldaten(umgebung.db)
+    assert ausfuehren("fixkosten.py") == "fertig"
+    assert not _text_im_log(umgebung.st, "Kraftstoff")
+    assert not _text_im_log(umgebung.st, "**Essen")
 
 
 def test_umbuchung_in_fonds_kauft_anteile(umgebung):
@@ -395,7 +452,7 @@ def test_lohn_assistent_verteilt_und_verrechnet(umgebung):
     st = umgebung.st
     st.KNOEPFE.update({"lohn_button", "lohn_buchen"})
     st.WERTE.update({"lohn_betrag": 1200.0, "lohn_datum": date(2026, 11, 30)})
-    assert ausfuehren("fixkosten.py") == "Rerun"
+    assert ausfuehren("kapital.py") == "Rerun"
     zeilen = _alle_inserts(umgebung.db, "fin_buchungen")
     lohn = [z for z in zeilen if z["typ"] == "einnahme"]
     assert len(lohn) == 1 and lohn[0]["betrag"] == 1200 and lohn[0]["topf_id"] == "t_lohn"
@@ -552,7 +609,8 @@ def test_app_mit_freischaltung_startet_auf_vermoegen(umgebung, monkeypatch):
     beispieldaten(umgebung.db)
     assert _app_starten(umgebung, monkeypatch) == "fertig"
     titel = [p.title for p in umgebung.st.NAV]
-    assert titel == ["Vermögen", "Buchungen", "Fixkosten", "Depot-Rendite", "Konten & Töpfe", "FuelBudget"]
+    assert titel == ["Übersicht", "Kapital verteilen", "Buchungen & Abgleich", "Konten & Töpfe",
+                     "FuelBudget", "DailyBudget", "Fixkosten", "Vermögen", "Kleidung", "Bildung", "Geschenke"]
 
 
 def test_app_ohne_freischaltung_nur_fuelbudget(umgebung, monkeypatch):

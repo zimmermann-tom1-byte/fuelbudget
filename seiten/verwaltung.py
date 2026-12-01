@@ -8,7 +8,7 @@ import pandas as pd
 import streamlit as st
 
 from finanzen import berechnung as b
-from finanzen import daten, zwei_faktor
+from finanzen import daten, sparten, zwei_faktor
 
 zwei_faktor.sicherstellen()
 
@@ -30,7 +30,8 @@ def topf_label(tid):
 st.title("Konten & Töpfe 🗂️")
 st.caption(
     "**Konto** = Ort, an dem Geld liegt (Volksbank-Fixkostenkonto, T212 Ausgabentopf, Geldmarktfonds, Brieftasche …). "
-    "**Topf** = Zweck innerhalb eines Kontos (KFZ-Versicherung, Gym, Geldbuße …). Die **Stufe** hängt am Topf."
+    "**Topf** = Zweck innerhalb eines Kontos (KFZ-Versicherung, Gym, Geldbuße …). Die **Stufe** hängt am Topf. "
+    "Jeder Topf gehört einer **Sparte** – nur dort kann auf ihn gebucht werden."
 )
 
 
@@ -148,12 +149,14 @@ with tab_konten:
         if alt is None or alt["bewertung"] == "anteile":
             einstandskurs = st.number_input("Einstandskurs je Anteil (nur Fonds, für den Startbestand)",
                                             min_value=0.0, value=None, step=0.001, format="%.3f")
-        erster_name, erste_stufe = None, None
+        erster_name, erste_stufe, erste_sparte = None, None, "holding"
         if alt is None:
             st.markdown("**Erster Topf**")
             c7, c8 = st.columns(2)
             erster_name = c7.text_input("Name des ersten Topfes", placeholder="z. B. Autorücklagen")
             erste_stufe = c8.selectbox("Stufe", stufen, format_func=b.STUFEN.get, key="erste_stufe")
+            erste_sparte = st.selectbox("Sparte des ersten Topfes", sparten.SPARTEN_REIHENFOLGE,
+                                        format_func=sparten.sparte_label, key="erste_sparte")
         notiz = st.text_input("Notiz", value="" if alt is None else _text(alt["notiz"]))
         aktiv = st.checkbox("Aktiv", value=True if alt is None else bool(alt["aktiv"]))
         ok = st.form_submit_button("Speichern", type="primary", width="stretch")
@@ -170,7 +173,8 @@ with tab_konten:
                 werte["sortierung"] = len(konten)
 
                 def _neu():
-                    kid = daten.konto_anlegen(werte, {"name": erster_name.strip(), "stufe": erste_stufe})
+                    kid = daten.konto_anlegen(werte, {"name": erster_name.strip(), "stufe": erste_stufe,
+                                                          "sparte": erste_sparte})
                     if bewertung == "anteile" and einstandskurs:
                         daten.einfuegen("kurse", {"konto_id": kid, "datum": str(heute.date()),
                                                   "kurs": einstandskurs, "notiz": "Einstandskurs"})
@@ -223,6 +227,22 @@ with tab_toepfe:
         name = st.text_input("Name (Zweck)", value="" if alt is None else alt["name"], max_chars=60)
         stufe = st.selectbox("Stufe", stufen, format_func=lambda s: f"{b.STUFEN[s]} – {b.STUFE_ERKLAERUNG[s]}",
                              index=stufen.index(alt["stufe"]) if alt is not None and alt["stufe"] in stufen else 0)
+        sp_opt = sparten.SPARTEN_REIHENFOLGE
+        c_sp, c_kl = st.columns(2)
+        sparte = c_sp.selectbox("Sparte (wer darf darauf buchen?)", sp_opt, format_func=sparten.sparte_label,
+                                index=sp_opt.index(alt["sparte"]) if alt is not None and alt["sparte"] in sp_opt else 0)
+        kl_opt = [None] + list(sparten.VERMOEGEN_KLASSEN)
+        klasse = c_kl.selectbox("Vermögensklasse (nur Sparte Vermögen)", kl_opt,
+                                format_func=lambda k: "–" if k is None else sparten.VERMOEGEN_KLASSEN[k]["name"],
+                                index=kl_opt.index(alt["vermoegen_klasse"]) if alt is not None
+                                and alt["vermoegen_klasse"] in kl_opt else 0)
+        c_r, c_a = st.columns(2)
+        rang_alt = alt["notfall_rang"] if alt is not None and pd.notna(alt["notfall_rang"]) else 0
+        rang = c_r.number_input("Notfall-Rang (1 = zuerst, 0 = nicht angreifbar)", min_value=0, max_value=50,
+                                step=1, value=int(rang_alt))
+        auto_k = c_a.checkbox("Zählt zu den Autokosten (FuelBudget)",
+                              value=False if alt is None else bool(alt["auto_kosten"]),
+                              help="z. B. KFZ-Versicherung: erscheint in FuelBudget unter „Was kostet mich das Auto?“")
         ziel = st.number_input("Zielbetrag (€, optional)", min_value=0.0, step=50.0, format="%.2f",
                                value=float(alt["zielbetrag"]) if alt is not None and pd.notna(alt["zielbetrag"]) else 0.0)
         standard = st.checkbox("Standardtopf des Kontos (hierhin fließen Zinsen und Abgleichsdifferenzen)",
@@ -232,7 +252,9 @@ with tab_toepfe:
         ok = st.form_submit_button("Speichern", type="primary", width="stretch")
     if ok:
         werte = {"name": name.strip(), "stufe": stufe, "zielbetrag": _zahl_oder_none(ziel),
-                 "art": b.STUFE_TOPF_ART[stufe], "notiz": notiz.strip() or None, "aktiv": aktiv}
+                 "art": b.STUFE_TOPF_ART[stufe], "notiz": notiz.strip() or None, "aktiv": aktiv,
+                 "sparte": sparte, "vermoegen_klasse": klasse if sparte == "vermoegen" else None,
+                 "notfall_rang": int(rang) or None, "auto_kosten": bool(auto_k)}
         if not werte["name"]:
             st.error("Bitte einen Namen eingeben.")
         else:
@@ -254,6 +276,24 @@ with tab_toepfe:
                     st.error("Auf diesem Topf liegen Buchungen. Bitte stattdessen deaktivieren.")
                 else:
                     _schreiben(lambda: daten.loeschen("toepfe", [t_id]), "Topf gelöscht.")
+
+    if not zugeordnet.empty:
+        st.markdown("---")
+        st.markdown("**Alle Töpfe nach Sparte**")
+        z = zugeordnet[zugeordnet["aktiv"]].copy()
+        z["_o"] = z["sparte"].map({s: i for i, s in enumerate(sparten.SPARTEN_REIHENFOLGE)}).fillna(99)
+        z = z.sort_values(["_o", "name"])
+        st.dataframe(pd.DataFrame({
+            "Sparte": z["sparte"].map(sparten.sparte_label),
+            "Topf": z["name"],
+            "Konto": z["konto_id"].map(konto_name),
+            "Klasse": z["vermoegen_klasse"].map(lambda k: sparten.VERMOEGEN_KLASSEN[k]["name"] if k in sparten.VERMOEGEN_KLASSEN else ""),
+            "Notfall-Rang": z["notfall_rang"],
+            "Autokosten": z["auto_kosten"],
+        }), hide_index=True, width="stretch")
+        ohne = z[z["sparte"].isna()]
+        if not ohne.empty:
+            st.warning("Ohne Sparte (niemand kann darauf buchen): " + ", ".join(ohne["name"]))
 
 # --- ZINSSAETZE --------------------------------------------------------------------
 with tab_zins:

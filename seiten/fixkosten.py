@@ -1,4 +1,8 @@
-"""Fixkosten: Lohn-Assistent, Positionen nach Konto, Faelligkeiten, Pflege.
+"""Sparte Fixkosten: Positionen nach Kategorie (mit Ratenzaehler), Faelligkeiten, Pflege.
+
+Nur Positionen, deren Topf zur Sparte Fixkosten gehoert. Kraftstoff (FuelBudget)
+sowie Essen/Freizeit (DailyBudget) sind Budgets anderer Sparten; den Lohn
+verteilt die Holding (Seite Kapital verteilen).
 
 Arten:
 - direkt:   Monatlich einzahlen, wird abgebucht (Volksbank, Ausgabentopf, Bargeld)
@@ -14,7 +18,7 @@ import pandas as pd
 import streamlit as st
 
 from finanzen import berechnung as b
-from finanzen import daten, zwei_faktor
+from finanzen import daten, sparten, zwei_faktor
 
 zwei_faktor.sicherstellen()
 
@@ -23,7 +27,10 @@ heute = pd.Timestamp(datetime.now(TZ).date())
 eur = b.eur
 
 d = daten.alles_aktuell(heute)
-konten, toepfe, fix = d["konten"], d["toepfe"], d["fixkosten"]
+konten, toepfe, fix_alle = d["konten"], d["toepfe"], d["fixkosten"]
+# Nur Positionen dieser Sparte (ohne Topf: hier, damit sie nicht verloren gehen)
+eigene_toepfe = set(sparten.toepfe_der_sparte(toepfe, "fixkosten", nur_aktiv=False)["id"])
+fix = fix_alle[fix_alle["topf_id"].isin(eigene_toepfe) | fix_alle["topf_id"].isna()] if not fix_alle.empty else fix_alle
 konto_name = dict(zip(konten["id"], konten["name"]))
 topf_name = dict(zip(toepfe["id"], toepfe["name"]))
 topf_konto = dict(zip(toepfe["id"], toepfe["konto_id"]))
@@ -49,106 +56,12 @@ werte = ts.set_index("topf_key")["wert"].to_dict()
 einstand = ts.set_index("topf_key")["einstand"].to_dict()
 status = b.fixkosten_status(fix, ts, heute)
 aktiv = status
-einst = daten.einstellungen()
-prognose = daten.kraftstoff_prognose(heute) if not fix.empty and fix["prognose_fuelbudget"].any() else None
 
 st.title("Fixkosten 📆")
 
-# --- LOHN-ASSISTENT ---------------------------------------------------------------------
-s = st.session_state
-kopf_l, kopf_r = st.columns([3, 1], vertical_alignment="center")
-zuletzt = einst.get("lohn_assistent_seit")
-kopf_l.caption("Sobald dein Lohn da ist: Der Assistent rechnet aus, was in welchen Topf muss, und bucht alles "
-               "mit einem Klick." + (f" Zuletzt genutzt am {pd.Timestamp(zuletzt):%d.%m.%Y}." if zuletzt else ""))
-if kopf_r.button("💶 Lohn ist da", type="primary", width="stretch", key="lohn_button"):
-    s["lohn_assistent"] = True
-
-if s.get("lohn_assistent") and not aktiv.empty:
-    with st.container(border=True):
-        st.subheader("💶 Lohn-Assistent")
-        lohn_topf = einst.get("lohn_topf_id")
-        t_opt = list(toepfe.loc[toepfe["aktiv"] & toepfe["konto_id"].notna(), "id"])
-        c1, c2, c3 = st.columns([2, 1, 1])
-        quelle = c1.selectbox("Lohn geht ein auf", t_opt, format_func=topf_label,
-                              index=t_opt.index(lohn_topf) if lohn_topf in t_opt else 0, key="lohn_quelle")
-        lohn = c2.number_input("Lohn netto (€)", min_value=0.0, step=10.0, format="%.2f", value=None,
-                               key="lohn_betrag", help="Leer lassen, wenn der Lohn schon gebucht ist.")
-        datum = c3.date_input("Datum", value=heute.date(), format="DD.MM.YYYY", key="lohn_datum")
-        if prognose:
-            st.caption(f"⛽ Kraftstoff laut FuelBudget-Prognose: **{eur(prognose['monat'])} / Monat** "
-                       f"({prognose['label']}).")
-
-        zeilen = []
-        for _, f in aktiv.iterrows():
-            if not isinstance(f["topf_id"], str):
-                continue
-            vorschlag = b.einzahlung_vorschlag(f, einstand.get(f["topf_id"], 0.0), pd.Timestamp(datum),
-                                               prognose["monat"] if prognose else None)
-            hinweis = ""
-            if f["modus"] == "ansparen":
-                # Stand NACH dieser Einzahlung, z. B. KFZ 102 € + 38 € bei 70 € Rate -> "2 von 3 Raten"
-                raten = b.raten_nach_einzahlung(einstand.get(f["topf_id"], 0.0), vorschlag, f["pro_monat"])
-                raten_txt = "–" if raten is None else (f"{raten:.0f}" if abs(raten - round(raten)) < 0.05
-                                                         else f"{raten:.1f}".replace(".", ","))
-                hinweis = f"{raten_txt} von {f['intervall_monate']} Raten"
-                if vorschlag == 0:
-                    hinweis += " · voll, wartet auf Rechnung"
-                elif f["rest_regel"] == "verrechnen" and abs(vorschlag - f["pro_monat"]) >= 0.005:
-                    hinweis += f" · {eur(f['pro_monat'] - vorschlag)} verrechnet"
-            elif f["modus"] == "budget":
-                hinweis = f"noch {eur(einstand.get(f['topf_id'], 0.0))} im Topf"
-            zeilen.append({"id": f["id"], "Position": f["name"], "Konto": konto_name.get(f["konto_id"], "?"),
-                           "Vorschlag": vorschlag, "Betrag (€)": vorschlag, "Hinweis": hinweis,
-                           "topf_id": f["topf_id"], "konto_id": f["konto_id"]})
-        plan = pd.DataFrame(zeilen)
-        if plan.empty:
-            st.info("Keiner Position ist ein Topf zugeordnet.")
-        else:
-            bearbeitet = st.data_editor(
-                plan, hide_index=True, width="stretch", key="lohn_plan",
-                disabled=["Position", "Konto", "Vorschlag", "Hinweis"],
-                column_order=["Position", "Konto", "Vorschlag", "Betrag (€)", "Hinweis"],
-                column_config={"Vorschlag": st.column_config.NumberColumn(format="%.2f €"),
-                               "Betrag (€)": st.column_config.NumberColumn(format="%.2f", step=0.01, min_value=0.0)},
-            )
-            bearbeitet["Betrag (€)"] = pd.to_numeric(bearbeitet["Betrag (€)"], errors="coerce").fillna(0.0)
-            je_konto = bearbeitet.groupby("konto_id")["Betrag (€)"].sum()
-            je_konto = je_konto[je_konto > 0.005]
-            gesamt = float(je_konto.sum())
-            st.markdown("**Das musst du jetzt verteilen:**")
-            for kid, summe in je_konto.items():
-                art = konten.set_index("id").at[kid, "art"]
-                verb = "abheben" if art == "bargeld" else ("in den Fonds einzahlen" if bewertung.get(kid) == "anteile"
-                                                         else "überweisen")
-                st.markdown(f"- **{konto_name[kid]}**: {eur(summe)} {verb}")
-            verfuegbar = (lohn or 0.0) + werte.get(quelle, 0.0)
-            rest = verfuegbar - gesamt
-            st.caption(f"Zusammen {eur(gesamt)}. Auf {topf_label(quelle)} bleiben danach {eur(rest)}"
-                       + (" – das reicht nicht!" if rest < -0.005 else "."))
-            b1, b2 = st.columns(2)
-            if b1.button("✅ Lohn & Einzahlungen buchen", type="primary", width="stretch", key="lohn_buchen"):
-                def _buchen():
-                    tag = str(pd.Timestamp(datum).date())
-                    neu = []
-                    if lohn:
-                        neu.append({"datum": tag, "konto_id": topf_konto[quelle], "topf_id": quelle,
-                                    "betrag": round(lohn, 2), "typ": "einnahme", "kategorie": "Gehalt",
-                                    "beschreibung": "Lohn"})
-                    for _, r in bearbeitet.iterrows():
-                        if r["Betrag (€)"] >= 0.005 and r["topf_id"] != quelle:
-                            neu.extend(b.umbuchung(tag, topf_konto[quelle], quelle, r["konto_id"], r["topf_id"],
-                                                   float(r["Betrag (€)"]), f"Monatseinzahlung {r['Position']}"))
-                    daten.konto_buchungen_speichern(neu, d["kurse"], d["zinssaetze"], konten)
-                    if prognose:
-                        for _, f in aktiv[aktiv["prognose_fuelbudget"]].iterrows():
-                            monat = round(prognose["monat"], 2)
-                            daten.aendern("fixkosten", f["id"], {"betrag": monat, "rate_monat": monat})
-                    daten.einstellungen_setzen({"lohn_assistent_seit": tag, "lohn_topf_id": quelle})
-                    s.pop("lohn_assistent", None)
-                _schreiben(_buchen, f"Gebucht: {eur(gesamt)} verteilt" + (f", Lohn {eur(lohn)}" if lohn else "") + ".")
-            if b2.button("Abbrechen", width="stretch", key="lohn_abbrechen"):
-                s.pop("lohn_assistent", None)
-                st.rerun()
+st.caption("Lohn verteilen? Das macht jetzt die Holding unter **Kapital verteilen** – dort werden alle Sparten "
+           "auf einmal gefüllt.")
+st.page_link("seiten/kapital.py", label="Zu Kapital verteilen", icon="💶")
 
 if fix.empty:
     st.info("Noch keine Fixkosten erfasst. Lege unten die erste an.")
@@ -158,14 +71,10 @@ if not aktiv.empty:
     pro_monat = float(aktiv["pro_monat"].sum())
     k1, k2, k3 = st.columns(3)
     k1.metric("Fixkosten pro Monat", eur(pro_monat),
-              help="Alles auf einen Monat umgerechnet (Raten), z. B. KFZ 304 € vierteljährlich = 102 € Rate.")
-    for spalte, modus, titel in ((k2, "ansparen", "davon angespart"), (k3, "budget", "davon Budget")):
-        spalte.metric(titel, eur(float(aktiv.loc[aktiv["modus"] == modus, "pro_monat"].sum())))
-    if prognose:
-        kraft = aktiv[aktiv["prognose_fuelbudget"]]
-        if not kraft.empty and abs(float(kraft["pro_monat"].sum()) - prognose["monat"]) >= 1:
-            st.caption(f"⛽ FuelBudget erwartet aktuell {eur(prognose['monat'])} / Monat für Kraftstoff, eingeplant sind "
-                       f"{eur(float(kraft['pro_monat'].sum()))}. Der Lohn-Assistent übernimmt die Prognose.")
+              help="Alles auf einen Monat umgerechnet (Raten), z. B. KFZ 210 € vierteljährlich = 70 € Rate.")
+    k2.metric("davon monatlich", eur(float(aktiv.loc[aktiv["modus"] != "ansparen", "pro_monat"].sum())))
+    k3.metric("davon angespart", eur(float(aktiv.loc[aktiv["modus"] == "ansparen", "pro_monat"].sum())),
+              help="Positionen, die alle paar Monate fällig werden – erkennbar am Ratenzähler, z. B. 3/6.")
 
     warnungen = aktiv[aktiv["fehlt_bei_faelligkeit"] > 0.005]
     for _, f in warnungen.iterrows():
@@ -176,30 +85,29 @@ if not aktiv.empty:
             "Stimmt die Fälligkeit? Sonst kommt der Rest aus dem Rest-Topf."
         )
 
-    st.markdown("### Nach Konto")
-    for kid, gruppe in aktiv.groupby("konto_id", sort=False):
-        kw = float(ts.loc[ts["konto_id"] == kid, "wert"].sum())
-        with st.expander(f"**{konto_name.get(kid, 'ohne Konto')}** — {eur(float(gruppe['pro_monat'].sum()))} / Monat "
-                         f"· Bestand {eur(kw)}", expanded=False):
+    st.markdown("### Nach Kategorie")
+    reihenfolge = {k: i for i, k in enumerate(sparten.FIX_KATEGORIEN)}
+    aktiv = aktiv.assign(_kat=aktiv["kategorie"].fillna("ohne Kategorie"),
+                         _o=aktiv["kategorie"].map(reihenfolge).fillna(99))
+    for kat, gruppe in aktiv.sort_values(["_o", "name"]).groupby("_kat", sort=False):
+        with st.expander(f"**{kat}** — {eur(float(gruppe['pro_monat'].sum()))} / Monat", expanded=False):
             for _, f in gruppe.iterrows():
                 w = werte.get(f["topf_id"], 0.0)
+                ort = konto_name.get(f["konto_id"], "?")
                 if f["modus"] == "ansparen":
-                    info = (f"{f['raten']:.1f} von {f['intervall_monate']} Raten".replace(".", ",")
-                            + f" · {eur(w)} von {eur(f['betrag'])} · fällig {f['naechste_faelligkeit']:%d.%m.%Y}")
+                    _, _, zaehler = sparten.raten_zaehler(f["naechste_faelligkeit"], f["intervall_monate"], heute)
                     st.progress(max(min(w / f["betrag"], 1.0), 0.0) if f["betrag"] else 0.0,
-                                text=f"**{f['name']}** — {eur(f['pro_monat'])} / Monat")
-                    st.caption(info)
-                elif f["modus"] == "budget":
-                    st.progress(max(min(w / f["pro_monat"], 1.0), 0.0) if f["pro_monat"] else 0.0,
-                                text=f"**{f['name']}** — noch {eur(w)} von {eur(f['pro_monat'])}")
-                    st.caption("Tankungen aus FuelBudget werden automatisch abgezogen." if f["prognose_fuelbudget"] else "")
+                                text=f"**{f['name']} {zaehler}** — {eur(f['pro_monat'])} / Monat · 🔁 angespart")
+                    st.caption(f"{eur(w)} von {eur(f['betrag'])} · fällig {f['naechste_faelligkeit']:%d.%m.%Y} · {ort}")
                 else:
                     auto = "automatisch" if f["auto_abbuchen"] else "per Klick"
                     st.markdown(f"**{f['name']}** — {eur(f['betrag'])} · nächste Abbuchung "
-                                f"{f['naechste_faelligkeit']:%d.%m.%Y} ({auto}) · im Topf {eur(w)}")
-            rest_toepfe = {t for t in gruppe["rest_topf_id"].dropna()}
-            for rt in rest_toepfe:
-                st.caption(f"↳ Rest-Topf **{topf_name.get(rt, '?')}**: {eur(werte.get(rt, 0.0))}")
+                                f"{f['naechste_faelligkeit']:%d.%m.%Y} ({auto}) · {ort} · im Topf {eur(w)}")
+    rest_toepfe = {t for t in aktiv["rest_topf_id"].dropna()}
+    if rest_toepfe:
+        st.caption("Puffer: " + " · ".join(f"**{topf_name.get(rt, '?')}** {eur(werte.get(rt, 0.0))}" for rt in rest_toepfe))
+    st.caption("Ratenzähler: Im Fälligkeitsmonat steht z. B. 6/6, im Monat danach 1/6. Verschiebt sich ein Termin, "
+               "änderst du nur die Fälligkeit unten – Zähler und Rate ziehen mit.")
 
     # --- FAELLIGKEITEN ------------------------------------------------------------------
     st.markdown("### Nächste Fälligkeiten (60 Tage)")
@@ -244,7 +152,6 @@ if not aktiv.empty:
             "- **Ansparen** (Geldmarktfonds): jeden Monat die Rate. Bei „Rest-Topf“ (KFZ, Linsen, Zahnarzt, GoodNotes) "
             "wandern Aufrundung und Zinsen nach der Zahlung in „Überschuss & Zinsen“, und ein Fehlbetrag kommt von "
             "dort. Bei „verrechnen“ (ESN) bleibt die Differenz im Topf, und die nächste Rate wird entsprechend kleiner.\n"
-            "- **Budget** (Kraftstoff): Der Assistent füllt auf die FuelBudget-Prognose auf, Tankungen ziehen automatisch ab.\n"
             "- **Warnung:** Reichen angesparte Raten plus die noch möglichen Einzahlungen bis zur Fälligkeit nicht, "
             "zeigt das Tool den Fehlbetrag an."
         )
@@ -257,17 +164,17 @@ f_id = st.selectbox("Position", f_opt, key="fix_auswahl",
                     format_func=lambda i: "➕ Neu anlegen" if i is None else f_namen.get(i, i))
 alt = fix.set_index("id").loc[f_id] if f_id else None
 
-t_opt = list(toepfe.loc[toepfe["aktiv"] & toepfe["konto_id"].notna(), "id"])
+t_opt = list(sparten.toepfe_der_sparte(toepfe, "fixkosten")["id"])
 if alt is not None and isinstance(alt["topf_id"], str) and alt["topf_id"] not in t_opt:
     t_opt.append(alt["topf_id"])
 NEUER_TOPF = "__neu__"
 k_opt = list(konten.loc[konten["aktiv"], "id"])
-modi, regeln, intervalle, kategorien = list(b.FIXKOSTEN_MODI), list(b.REST_REGELN), list(b.INTERVALLE), b.AUSGABE_KATEGORIEN
+modi, regeln, intervalle, kategorien = ["direkt", "ansparen"], list(b.REST_REGELN), list(b.INTERVALLE), sparten.FIX_KATEGORIEN
 
 with st.form(f"fix_form_{f_id}"):
     name = st.text_input("Name", value="" if alt is None else alt["name"], max_chars=60, placeholder="z. B. Kfz-Versicherung")
     modus = st.selectbox("Art", modi, format_func=b.FIXKOSTEN_MODI.get,
-                         index=modi.index(alt["modus"]) if alt is not None else 0)
+                         index=modi.index(alt["modus"]) if alt is not None and alt["modus"] in modi else 0)
     c1, c2, c3 = st.columns(3)
     betrag = c1.number_input("Rechnungsbetrag (€)", min_value=0.0, step=1.0, format="%.2f",
                              value=float(alt["betrag"]) if alt is not None else 0.0)
@@ -280,6 +187,7 @@ with st.form(f"fix_form_{f_id}"):
     faellig = c4.date_input("Nächste Fälligkeit", format="DD.MM.YYYY",
                             value=alt["naechste_faelligkeit"].date() if alt is not None else heute.date())
     kat_alt = alt["kategorie"] if alt is not None and pd.notna(alt["kategorie"]) else "Abos & Verträge"
+
     kategorie = c5.selectbox("Kategorie", kategorien, index=kategorien.index(kat_alt) if kat_alt in kategorien else 0)
     topf_opt = t_opt + [NEUER_TOPF]
     topf = st.selectbox("Topf", topf_opt,
@@ -296,11 +204,8 @@ with st.form(f"fix_form_{f_id}"):
                              format_func=lambda t: "– keiner –" if t is None else topf_label(t),
                              index=rest_opt.index(alt["rest_topf_id"]) if alt is not None and alt["rest_topf_id"] in rest_opt else 0,
                              help="z. B. Sicherheitsmarge (Volksbank) oder Überschuss & Zinsen (Geldmarktfonds)")
-    c8, c9 = st.columns(2)
-    auto = c8.checkbox("Lastschrift automatisch buchen", value=False if alt is None else bool(alt["auto_abbuchen"]),
+    auto = st.checkbox("Lastschrift automatisch buchen", value=False if alt is None else bool(alt["auto_abbuchen"]),
                        help="Nur bei Art „Direkt“ und festem Betrag. Das Tool bucht am Fälligkeitstag selbst.")
-    prog = c9.checkbox("Betrag aus FuelBudget-Prognose", value=False if alt is None else bool(alt["prognose_fuelbudget"]),
-                       help="Nur für Kraftstoff (Art „Budget“).")
     notiz = st.text_input("Notiz", value="" if alt is None or pd.isna(alt["notiz"]) else alt["notiz"])
     aktiv_cb = st.checkbox("Aktiv", value=True if alt is None else bool(alt["aktiv"]))
     ok = st.form_submit_button("Speichern", type="primary", width="stretch")
@@ -313,12 +218,13 @@ if ok:
         def _speichern():
             tid = topf
             if tid == NEUER_TOPF:
-                tid = daten.topf_anlegen({"name": name.strip(), "stufe": "fixkosten", "konto_id": neues_konto})
+                tid = daten.topf_anlegen({"name": name.strip(), "stufe": "fixkosten", "konto_id": neues_konto,
+                                          "sparte": "fixkosten"})
             werte_fix = {"name": name.strip(), "betrag": round(betrag, 2), "intervall_monate": int(intervall),
                          "rate_monat": round(rate, 2) if rate else None, "naechste_faelligkeit": str(faellig),
                          "topf_id": tid, "konto_id": topf_konto.get(tid, neues_konto), "modus": modus,
                          "rest_regel": regel, "rest_topf_id": rest_topf, "auto_abbuchen": bool(auto and modus == "direkt"),
-                         "prognose_fuelbudget": bool(prog), "kategorie": kategorie,
+                         "kategorie": kategorie,
                          "notiz": notiz.strip() or None, "aktiv": aktiv_cb}
             if f_id is None:
                 daten.einfuegen("fixkosten", werte_fix)
@@ -336,6 +242,8 @@ if not fix.empty:
     st.dataframe(pd.DataFrame({
         "Name": alle["name"],
         "Art": alle["modus"].map({"direkt": "Direkt", "ansparen": "Ansparen", "budget": "Budget"}),
+        "Rate": [sparten.raten_zaehler(fa, iv, heute)[2] if m == "ansparen" else ""
+                 for fa, iv, m in zip(alle["naechste_faelligkeit"], alle["intervall_monate"], alle["modus"])],
         "Betrag": alle["betrag"],
         "Intervall": alle["intervall_monate"].map(b.INTERVALLE),
         "Rate / Monat": alle["pro_monat"],

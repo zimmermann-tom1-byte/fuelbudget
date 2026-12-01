@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from finanzen import berechnung as b
-from finanzen import daten, zwei_faktor
+from finanzen import daten, sparte_ui, zwei_faktor
 
 zwei_faktor.sicherstellen()
 
@@ -22,7 +22,12 @@ posten = d["konten"]
 kandidaten = posten[posten["aktiv"] & (posten["art"].isin(["depot", "dividenden"])
                                        | posten["ertragsart"].isin(["markt", "dividende"]))]
 
-st.title("Depot-Rendite 📈")
+st.title("Vermögen 📈")
+st.caption("Sparte Vermögen: langfristige Anlagen, getrennt nach Klasse. Unten trägst du die wöchentliche "
+           "Depot-Performance ein.")
+_u = b.ueberblick(d["konten"], d["toepfe"], d["buchungen"], d["zinssaetze"], d["verbindlichkeiten"], heute, d["kurse"])
+sparte_ui.vermoegen_klassen_anzeige(_u, d["toepfe"])
+st.markdown("### Depot-Rendite")
 st.caption(
     "Trage einmal pro Woche (z. B. freitags) die Wochenperformance aus der App ein und, wenn du magst, "
     f"den aktuellen Depotwert. Ab {b.MIN_WOCHEN_RENDITE} Wochen übernimmt das Tool die daraus berechnete "
