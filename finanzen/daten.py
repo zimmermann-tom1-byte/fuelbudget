@@ -28,7 +28,13 @@ TABELLEN = {
     "fixkosten": "fin_fixkosten",
     "depot_wochen": "fin_depot_wochen",
     "kurse": "fin_kurse",
+    "belege": "fin_belege",
+    "beleg_positionen": "fin_beleg_positionen",
+    "csv_importe": "fin_csv_importe",
+    "haendler_regeln": "fin_haendler_regeln",
 }
+# Was jede Finanzseite braucht (alles()); Belege & Co. werden nur bei Bedarf geladen
+KERN = ["konten", "toepfe", "zinssaetze", "verbindlichkeiten", "buchungen", "fixkosten", "depot_wochen", "kurse"]
 
 _SPALTEN = {
     "konten": ["id", "name", "institut", "art", "ertragsart", "risiko", "standard_topf_id",
@@ -39,12 +45,16 @@ _SPALTEN = {
     "zinssaetze": ["id", "konto_id", "gueltig_ab", "satz_pa", "notiz"],
     "verbindlichkeiten": ["id", "name", "betrag_gesamt", "rate_monat", "topf_id", "erledigt", "notiz"],
     "buchungen": ["id", "datum", "konto_id", "topf_id", "betrag", "typ", "kategorie",
-                  "beschreibung", "gruppe", "verbindlichkeit_id", "erstellt_am", "tank_id", "anteile"],
+                  "beschreibung", "gruppe", "verbindlichkeit_id", "erstellt_am", "tank_id", "anteile", "beleg_id"],
     "fixkosten": ["id", "name", "betrag", "intervall_monate", "naechste_faelligkeit", "konto_id",
                   "kategorie", "aktiv", "notiz", "topf_id", "modus", "rate_monat", "rest_regel",
                   "rest_topf_id", "auto_abbuchen", "prognose_fuelbudget", "prognose_eigen"],
     "depot_wochen": ["id", "konto_id", "datum", "performance_pct", "depotwert", "notiz"],
     "kurse": ["id", "konto_id", "datum", "kurs", "wert", "notiz"],
+    "belege": ["id", "datum", "haendler", "summe", "bild_pfad", "empfehlung", "notiz", "erstellt_am"],
+    "beleg_positionen": ["id", "beleg_id", "text", "betrag", "kategorie", "buchung_id"],
+    "csv_importe": ["id", "konto_id", "von", "bis", "zeilen", "erstellt_am"],
+    "haendler_regeln": ["haendler", "kategorie"],
 }
 
 
@@ -110,7 +120,7 @@ def laden(name: str) -> pd.DataFrame:
 
 
 def alles() -> dict[str, pd.DataFrame]:
-    return {name: laden(name) for name in TABELLEN}
+    return {name: laden(name) for name in KERN}
 
 
 def cache_leeren() -> None:
@@ -156,14 +166,14 @@ def topf_anlegen(werte: dict) -> str:
 
 
 def konto_buchungen_speichern(zeilen: list[dict], kurse: pd.DataFrame, zinssaetze: pd.DataFrame,
-                              konten: pd.DataFrame) -> None:
-    """Buchungen speichern; bei Fonds-Konten die Anteile zum Tageskurs ergaenzen."""
+                              konten: pd.DataFrame) -> list[dict]:
+    """Buchungen speichern (gibt die gespeicherten Zeilen zurueck); bei Fonds-Konten die Anteile zum Tageskurs ergaenzen."""
     bewertung = konten.set_index("id")["bewertung"].to_dict()
     for z in zeilen:
         if bewertung.get(z["konto_id"]) == "anteile" and z.get("anteile") is None:
             kurs, _ = b.kurs_geschaetzt(kurse, zinssaetze, z["konto_id"], z["datum"])
             z["anteile"] = b.anteile_fuer(z["betrag"], kurs)
-    einfuegen("buchungen", zeilen)
+    return einfuegen("buchungen", zeilen)
 
 
 def aendern(name: str, zeilen_id: str, werte: dict) -> None:
@@ -242,12 +252,17 @@ def kraftstoff_prognose(heute) -> dict:
     res = (anmeldung.client().table("transactions").select("date,amount")
            .eq("user_id", _uid()).execute())
     df = pd.DataFrame(res.data or [])
+    try:
+        fe = anmeldung.client().table("fuel_einstellungen").select("prognose_ab").eq("user_id", _uid()).execute()
+        ab = (fe.data or [{}])[0].get("prognose_ab")
+    except Exception:
+        ab = None
     if df.empty:
         wert = {"monat": 0.0, "woche": 0.0, "label": "keine Tankungen"}
     else:
         df["date"] = pd.to_datetime(df["date"])
         df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
-        wert = forecast.monatsprognose(df, pd.Timestamp(heute))
+        wert = forecast.monatsprognose(df, pd.Timestamp(heute), ab)
     st.session_state[key] = (time.time(), wert)
     return wert
 

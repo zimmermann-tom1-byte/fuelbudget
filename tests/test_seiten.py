@@ -283,7 +283,7 @@ def beispieldaten(db):
 
 
 SEITEN = ["vermoegen.py", "buchungen.py", "verwaltung.py", "fixkosten.py", "depot.py", "kapital.py",
-          "dailybudget.py", "kleidung.py", "bildung.py", "geschenke.py"]
+          "dailybudget.py", "kleidung.py", "bildung.py", "geschenke.py", "abgleich.py", "belege.py"]
 
 
 @pytest.mark.parametrize("seite", SEITEN)
@@ -294,7 +294,8 @@ def test_seiten_leer(umgebung, seite):
 @pytest.mark.parametrize("seite", SEITEN)
 def test_seiten_mit_daten(umgebung, seite):
     beispieldaten(umgebung.db)
-    assert ausfuehren(seite) == "fertig"
+    # Abgleich ohne Datei und Belege ohne Belege enden bewusst mit st.stop()
+    assert ausfuehren(seite) == ("Stop" if seite in ("abgleich.py", "belege.py") else "fertig")
 
 
 def test_ohne_zweiten_faktor_kein_datenzugriff(umgebung):
@@ -609,7 +610,8 @@ def test_app_mit_freischaltung_startet_auf_vermoegen(umgebung, monkeypatch):
     beispieldaten(umgebung.db)
     assert _app_starten(umgebung, monkeypatch) == "fertig"
     titel = [p.title for p in umgebung.st.NAV]
-    assert titel == ["Übersicht", "Kapital verteilen", "Buchungen & Abgleich", "Konten & Töpfe",
+    assert titel == ["Übersicht", "Kapital verteilen", "Buchungen & Abgleich", "Karten-Abgleich", "Belege",
+                     "Konten & Töpfe",
                      "FuelBudget", "DailyBudget", "Fixkosten", "Vermögen", "Kleidung", "Bildung", "Geschenke"]
 
 
@@ -638,3 +640,131 @@ def test_fehlertext_gibt_startbestand_regel_weiter(umgebung):
     exc = Exception("{'code': 'P0001'}")
     exc.message = "Die Buchung vom 30.10.2026 liegt vor dem Startbestand dieses Kontos (01.11.2026)."
     assert daten.fehlertext(exc) == exc.message
+
+
+# --- Beleg-Scan und Karten-Abgleich ----------------------------------------------------------
+
+class _Datei:
+    def __init__(self, inhalt: bytes, typ: str):
+        self._inhalt, self.type = inhalt, typ
+
+    def getvalue(self):
+        return self._inhalt
+
+
+def _ki_antwort(monkeypatch, eingabe):
+    import requests
+
+    class Antwort:
+        status_code = 200
+
+        def json(self):
+            return {"content": [{"type": "tool_use", "name": "beleg_erfassen", "input": eingabe}]}
+
+    aufrufe = []
+    monkeypatch.setattr(requests, "post", lambda *a, **k: aufrufe.append(k) or Antwort())
+    return aufrufe
+
+
+def test_beleg_scan_teilt_gemischten_bon_auf_sparten(umgebung, monkeypatch):
+    beispieldaten(umgebung.db)
+    st = umgebung.st
+    st.SECRETS["ANTHROPIC_API_KEY"] = "test"
+    aufrufe = _ki_antwort(monkeypatch, {
+        "haendler": "Rewe", "datum": "2026-11-04", "summe": 12.48,
+        "positionen": [{"text": "Milch", "betrag": 1.29, "kategorie": "Essen"},
+                       {"text": "Brot", "betrag": 2.49, "kategorie": "Essen"},
+                       {"text": "Duschgel", "betrag": 8.95, "kategorie": "Gesundheit & Pflege"},
+                       {"text": "Pfand", "betrag": -0.25, "kategorie": "Essen"}],
+        "aufbewahren": {"empfehlung": False, "begruendung": "Normaler Lebensmitteleinkauf."}})
+    st.WERTE["daily_scan_datei"] = _Datei(b"bild", "image/png")
+    st.KNOEPFE.add("daily_scan_lesen")
+    assert ausfuehren("dailybudget.py") == "fertig"
+    assert aufrufe and aufrufe[0]["json"]["model"] == "claude-haiku-5-5"
+    assert not _alle_inserts(umgebung.db, "fin_buchungen")       # erst nach Bestaetigung buchen
+    st.KNOEPFE.add("daily_scan_buchen")
+    assert ausfuehren("dailybudget.py") == "Rerun"
+    aus = {z["kategorie"]: z for z in _alle_inserts(umgebung.db, "fin_buchungen") if z["typ"] == "ausgabe"}
+    assert aus["Essen"]["betrag"] == pytest.approx(-3.53) and aus["Essen"]["topf_id"] == "t_essen"
+    assert aus["Gesundheit & Pflege"]["betrag"] == pytest.approx(-8.95) and aus["Gesundheit & Pflege"]["konto_id"] == "aus"
+    beleg = umgebung.db["fin_belege"][-1]
+    assert beleg["bild_pfad"] is None and beleg["summe"] == pytest.approx(12.48)
+    assert len(umgebung.db["fin_beleg_positionen"]) == 4
+    assert all(p["buchung_id"] for p in umgebung.db["fin_beleg_positionen"])
+
+
+def test_beleg_scan_ohne_schluessel_ausgegraut(umgebung):
+    beispieldaten(umgebung.db)
+    assert ausfuehren("dailybudget.py") == "fertig"
+    assert _text_im_log(umgebung.st, "Beleg-Scan ist nicht eingerichtet")
+
+
+CSV = """Action,Time (UTC),Notes,ID,Gross Total,Currency (Gross Total),Merchant name,Merchant category
+Card debit,2026-11-02 10:41:29+00:00,,a1,-3.90,"EUR","Studierendenwerk Dortmund","RESTAURANTS"
+Card debit,2026-11-03 15:20:52+00:00,,a2,-12.50,"EUR","REWE Paßgang","RETAIL_STORES"
+Card debit,2026-11-04 14:51:47+00:00,,a3,-19.28,"EUR","McDonald's","RESTAURANTS"
+Deposit,2026-11-02 15:46:50+00:00,"Bank Transfer",a4,16.74,"EUR",,
+"""
+
+
+def test_karten_abgleich_findet_fehlende_und_lernt(umgebung):
+    beispieldaten(umgebung.db)
+    umgebung.db["fin_buchungen"].append({"id": "b_rewe", "user_id": UID, "datum": "2026-11-04", "konto_id": "aus",
+                                         "topf_id": "t_essen", "betrag": "-12.50", "typ": "ausgabe",
+                                         "kategorie": "Essen", "beschreibung": "Rewe", "gruppe": None,
+                                         "verbindlichkeit_id": None, "tank_id": None, "anteile": None})
+    st = umgebung.st
+    st.WERTE.update({"abgl_csv_datei": _Datei(CSV.encode(), "text/csv"), "abgl_csv_konto": "aus"})
+    st.KNOEPFE.add("abgl_csv_uebernehmen")
+    assert ausfuehren("abgleich.py") == "Rerun"
+    imp = umgebung.db["fin_csv_importe"][-1]
+    assert (imp["von"], imp["bis"], imp["zeilen"]) == ("2026-11-02", "2026-11-04", 3)
+    neu = {z["beschreibung"]: z for z in _alle_inserts(umgebung.db, "fin_buchungen")}
+    assert set(neu) == {"Studierendenwerk Dortmund (Karten-Abgleich)", "McDonald's (Karten-Abgleich)"}
+    assert neu["McDonald's (Karten-Abgleich)"]["kategorie"] == "Freizeit"
+    assert {r["haendler"] for r in umgebung.db["fin_haendler_regeln"]} == {"Studierendenwerk Dortmund", "McDonald's"}
+
+
+def test_erinnerung_bis_der_vormonat_abgeglichen_ist(umgebung):
+    beispieldaten(umgebung.db)
+    assert ausfuehren("vermoegen.py") == "fertig"
+    assert _text_im_log(umgebung.st, "Karten-Abgleich")
+    umgebung.st.LOG.clear()
+    from finanzen import daten
+    daten.cache_leeren()
+    umgebung.db["fin_csv_importe"] = [{"id": "i1", "user_id": UID, "konto_id": "aus", "von": "2026-10-01",
+                                       "bis": "2026-10-31", "zeilen": 40}]
+    assert ausfuehren("vermoegen.py") == "fertig"
+    assert not _text_im_log(umgebung.st, "Zeit für den Karten-Abgleich")
+
+
+def test_tankbeleg_scan_fuellt_formular(umgebung, monkeypatch):
+    beispieldaten(umgebung.db)
+    _tankungen(umgebung.db)
+    st = umgebung.st
+    st.SECRETS["ANTHROPIC_API_KEY"] = "test"
+    _ki_antwort(monkeypatch, {"haendler": "Shell", "datum": "2026-11-04", "summe": 53.19,
+                              "positionen": [{"text": "Super E10", "betrag": 53.19, "kategorie": "Auto"}],
+                              "tankung": {"liter": 30.05, "preis_pro_liter": 1.77},
+                              "aufbewahren": {"empfehlung": False, "begruendung": "Normaler Tankbeleg."}})
+    st.WERTE["tank_datei"] = _Datei(b"bild", "image/jpeg")
+    st.KNOEPFE.add("tank_lesen")
+    assert ausfuehren("fuelbudget.py") == "fertig"
+    s = st.session_state
+    assert (s["tank_betrag"], s["tank_preis"], str(s["tank_datum"])) == (53.19, 1.77, "2026-11-04")
+    st.SUBMIT.add("add_transaction_form")
+    st.WERTE["Kilometerstand (optional)"] = 113000.0
+    assert ausfuehren("fuelbudget.py") == "Rerun"
+    neu = umgebung.db["transactions"][-1]
+    assert (neu["amount"], neu["location"], neu["preis_pro_liter"]) == (53.19, "Shell", 1.77)
+
+
+def test_belege_seite_zeigt_positionen(umgebung):
+    beispieldaten(umgebung.db)
+    umgebung.db["fin_belege"] = [{"id": "bel1", "user_id": UID, "datum": "2026-11-03", "haendler": "Thalia",
+                                  "summe": 34.99, "bild_pfad": None, "empfehlung": "Aufbewahren: Fachbuch",
+                                  "notiz": None, "erstellt_am": "2026-11-03T10:00:00"}]
+    umgebung.db["fin_beleg_positionen"] = [{"id": "p1", "user_id": UID, "beleg_id": "bel1", "text": "Technische Mechanik",
+                                            "betrag": 34.99, "kategorie": "Bildung", "buchung_id": None}]
+    assert ausfuehren("belege.py") == "fertig"
+    assert _text_im_log(umgebung.st, "Fachbuch")
