@@ -149,6 +149,10 @@ def einfache_sparte(sparte: str) -> None:
                    "nächste Jahr ableiten.")
 
     st.markdown("### Ausgabe buchen")
+    from finanzen import beleg_scan
+    with st.expander("📷 Beleg scannen", expanded=bool(st.session_state.get(f"{sparte}_scan_ergebnis"))):
+        beleg_scan.scan_bereich(d, h, f"{sparte}_scan",
+                                konto_standard=toepfe["konto_id"].iloc[0] if not toepfe.empty else None)
     ausgabe_formular(d, sparte, h, key=sparte, finanzierung=budget.empty)
 
     st.markdown("### Verlauf (12 Monate)")

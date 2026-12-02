@@ -11,7 +11,7 @@ import streamlit as st
 
 import anmeldung
 from finanzen import berechnung as b
-from finanzen import daten, sparten, zwei_faktor
+from finanzen import beleg_scan, daten, sparten, zwei_faktor
 
 
 def verschleiss_monat(d: dict, topf: pd.Series, heute) -> tuple[float, str]:
@@ -64,6 +64,9 @@ def abschnitt(heute, kraftstoff_monat: float) -> None:
 
     if verschleiss.empty:
         return
+    with st.expander("📷 Werkstattrechnung / Teile-Beleg scannen",
+                     expanded=bool(st.session_state.get("auto_scan_ergebnis"))):
+        beleg_scan.scan_bereich(d, heute, "auto_scan", konto_standard=verschleiss["konto_id"].iloc[0])
     with st.expander("🔧 Werkstatt, Teile, Öl buchen"):
         t_opt = list(verschleiss["id"])
         name = dict(zip(toepfe["id"], toepfe["name"]))
