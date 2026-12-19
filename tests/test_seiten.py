@@ -283,7 +283,7 @@ def beispieldaten(db):
 
 
 SEITEN = ["vermoegen.py", "buchungen.py", "verwaltung.py", "fixkosten.py", "depot.py", "kapital.py",
-          "dailybudget.py", "kleidung.py", "bildung.py", "geschenke.py", "abgleich.py", "belege.py"]
+          "dailybudget.py", "kleidung.py", "bildung.py", "geschenke.py", "abgleich.py", "belege.py", "chat.py"]
 
 
 @pytest.mark.parametrize("seite", SEITEN)
@@ -610,7 +610,7 @@ def test_app_mit_freischaltung_startet_auf_vermoegen(umgebung, monkeypatch):
     beispieldaten(umgebung.db)
     assert _app_starten(umgebung, monkeypatch) == "fertig"
     titel = [p.title for p in umgebung.st.NAV]
-    assert titel == ["Übersicht", "Kapital verteilen", "Buchungen & Abgleich", "Karten-Abgleich", "Belege",
+    assert titel == ["Übersicht", "Chat", "Kapital verteilen", "Buchungen & Abgleich", "Karten-Abgleich", "Belege",
                      "Konten & Töpfe",
                      "FuelBudget", "DailyBudget", "Fixkosten", "Vermögen", "Kleidung", "Bildung", "Geschenke"]
 
@@ -768,3 +768,59 @@ def test_belege_seite_zeigt_positionen(umgebung):
                                             "betrag": 34.99, "kategorie": "Bildung", "buchung_id": None}]
     assert ausfuehren("belege.py") == "fertig"
     assert _text_im_log(umgebung.st, "Fachbuch")
+
+
+# --- Chat / Finanz-Bot --------------------------------------------------------------------------
+
+class _Http:
+    def __init__(self, daten, status=200):
+        self._d, self.status_code = daten, status
+
+    def json(self):
+        return self._d
+
+
+def _bot_mock(monkeypatch, antworten):
+    import requests
+    aufrufe = []
+    monkeypatch.setattr(requests, "get", lambda url, **k: _Http({"ok": True, "bot": "dailyfinance_bot", "ki": True}))
+    monkeypatch.setattr(requests, "post", lambda url, **k: aufrufe.append((url, k)) or _Http({"antworten": antworten}))
+    return aufrufe
+
+
+def test_chat_schickt_text_mit_nutzer_token(umgebung, monkeypatch):
+    beispieldaten(umgebung.db)
+    st = umgebung.st
+    st.SECRETS.update({"SUPABASE_URL": "https://x.supabase.co", "SUPABASE_KEY": "anon"})
+    aufrufe = _bot_mock(monkeypatch, [{"text": "✅ Rewe · 12,40 € → Essen", "knoepfe": [[{"text": "↩️", "data": "u|g1"}]]}])
+    st.WERTE["chat_eingabe"] = "Rewe 12,40"
+    assert ausfuehren("chat.py") == "Rerun"
+    url, k = aufrufe[0]
+    assert url == "https://x.supabase.co/functions/v1/finanz-bot"
+    assert k["json"] == {"text": "Rewe 12,40"} and k["headers"]["Authorization"] == "Bearer nutzer-token"
+    verlauf = st.session_state["chat_verlauf"]
+    assert [m["rolle"] for m in verlauf] == ["user", "assistant"] and verlauf[1]["knoepfe"][0][0]["data"] == "u|g1"
+
+
+def test_chat_knopf_wird_weitergereicht(umgebung, monkeypatch):
+    beispieldaten(umgebung.db)
+    st = umgebung.st
+    st.SECRETS.update({"SUPABASE_URL": "https://x.supabase.co", "SUPABASE_KEY": "anon"})
+    aufrufe = _bot_mock(monkeypatch, [{"text": "✅ gebucht"}])
+    st.session_state["chat_verlauf"] = [{"rolle": "assistant", "text": "❓ Topf?",
+                                         "knoepfe": [[{"text": "Essen", "data": "t|abc|0"}]]}]
+    st.KNOEPFE.add("chat_k_0_0_t|abc|0")
+    assert ausfuehren("chat.py") == "Rerun"
+    assert aufrufe[0][1]["json"] == {"knopf": "t|abc|0"}
+    assert st.session_state["chat_verlauf"][0]["erledigt"] is True
+
+
+def test_kopplungscode_wird_gespeichert(umgebung, monkeypatch):
+    beispieldaten(umgebung.db)
+    st = umgebung.st
+    st.SECRETS.update({"SUPABASE_URL": "https://x.supabase.co", "SUPABASE_KEY": "anon"})
+    _bot_mock(monkeypatch, [])
+    st.KNOEPFE.add("bot_code")
+    assert ausfuehren("chat.py") == "fertig"
+    code = umgebung.db["fin_bot_kopplung"][-1]["code"]
+    assert len(code) == 8 and st.session_state["bot_code"] == code

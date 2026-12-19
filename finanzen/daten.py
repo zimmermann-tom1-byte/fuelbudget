@@ -32,6 +32,7 @@ TABELLEN = {
     "beleg_positionen": "fin_beleg_positionen",
     "csv_importe": "fin_csv_importe",
     "haendler_regeln": "fin_haendler_regeln",
+    "bot_kopplung": "fin_bot_kopplung",
 }
 # Was jede Finanzseite braucht (alles()); Belege & Co. werden nur bei Bedarf geladen
 KERN = ["konten", "toepfe", "zinssaetze", "verbindlichkeiten", "buchungen", "fixkosten", "depot_wochen", "kurse"]
@@ -54,7 +55,8 @@ _SPALTEN = {
     "belege": ["id", "datum", "haendler", "summe", "bild_pfad", "empfehlung", "notiz", "erstellt_am"],
     "beleg_positionen": ["id", "beleg_id", "text", "betrag", "kategorie", "buchung_id"],
     "csv_importe": ["id", "konto_id", "von", "bis", "zeilen", "erstellt_am"],
-    "haendler_regeln": ["haendler", "kategorie"],
+    "haendler_regeln": ["haendler", "kategorie", "topf_id", "art"],
+    "bot_kopplung": ["code", "gueltig_bis"],
 }
 
 
