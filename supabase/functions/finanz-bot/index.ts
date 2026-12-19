@@ -12,12 +12,12 @@
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { encodeBase64 } from "jsr:@std/encoding@1/base64";
 import * as L from "./logik.ts";
+import { claude } from "./ki.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const db = createClient(SUPABASE_URL, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
-const ANTHROPIC_KEY = Deno.env.get("ANTHROPIC_API_KEY");
+const ANTHROPIC_KEY = Deno.env.get("ANTHROPIC_API_KEY");  // nur fuer die Statusanzeige; Aufrufe in ki.ts
 const TG_TOKEN = Deno.env.get("TELEGRAM_BOT_TOKEN");
-const MODELL = "claude-haiku-5-5";
 const FUNKTION_URL = `${SUPABASE_URL}/functions/v1/finanz-bot`;
 
 const CORS = {
@@ -89,26 +89,6 @@ async function letzteMerken(ctx: Kontext, aktion: Record<string, unknown>) {
 
 // ---------------------------------------------------------------------------------- KI
 
-async function claude(system: string, inhalt: unknown[], werkzeug: Record<string, unknown>) {
-  if (!ANTHROPIC_KEY) throw new Error("ANTHROPIC_API_KEY fehlt in den Supabase-Secrets.");
-  const r = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: { "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-    body: JSON.stringify({
-      model: MODELL, max_tokens: 2000, system, tools: [werkzeug],
-      tool_choice: { type: "tool", name: werkzeug.name }, messages: [{ role: "user", content: inhalt }],
-    }),
-  });
-  const data = await r.json();
-  if (!r.ok) {
-    const m: string = data?.error?.message ?? r.statusText;
-    throw new Error(m.toLowerCase().includes("credit") ? "Kein Guthaben mehr bei Anthropic – bitte aufladen." : m);
-  }
-  const block = (data.content ?? []).find((b: { type: string }) => b.type === "tool_use");
-  if (!block) throw new Error("Die KI hat nichts zurückgegeben.");
-  return block.input;
-}
-
 const WERKZEUG_TEXT = {
   name: "verarbeiten",
   description: "Wandelt die Nachricht in Buchungen, eine Korrektur oder eine kurze Antwort um.",
@@ -131,8 +111,12 @@ const WERKZEUG_TEXT = {
         },
       },
       korrektur: {
-        type: ["object", "null"], description: "Wenn der Nutzer die LETZTE Buchung korrigiert, z. B. 'war Freizeit'",
-        properties: { kategorie: { type: ["string", "null"] }, topf: { type: ["string", "null"] } },
+        type: ["object", "null"],
+        description: "Wenn der Nutzer die LETZTE Buchung korrigiert ('war Freizeit') oder einen Artikel des letzten Bons ('L&M war Freizeit')",
+        properties: {
+          kategorie: { type: ["string", "null"] }, topf: { type: ["string", "null"] },
+          artikel: { type: ["string", "null"], description: "Nur wenn ein einzelner Artikel vom Bon gemeint ist" },
+        },
       },
       rueckgaengig: { type: "boolean", description: "Nutzer will die letzte Buchung löschen" },
       antwort: { type: ["string", "null"], description: "Kurze Antwort, wenn die Nachricht keine Buchung ist" },
@@ -143,7 +127,8 @@ const WERKZEUG_TEXT = {
 
 async function verstehen(text: string, ctx: Kontext) {
   const toepfe = ctx.toepfe.filter((t) => t.aktiv).map((t) => `${t.name} (${t.sparte ?? "-"})`).join(", ");
-  const regeln = ctx.regeln.slice(0, 80).map((r) => `${r.haendler} → ${r.kategorie} (${r.art})`).join("; ");
+  const regeln = ctx.regeln.filter((r) => r.art !== "artikel").slice(0, 80)
+    .map((r) => `${r.haendler} → ${r.kategorie} (${r.art})`).join("; ");
   const letzte = ctx.letzte.slice(0, 3).map((a) => a.text).join(" | ");
   const system = `Du bist der Buchungs-Assistent eines privaten Finanztools. Heute ist ${heute()} (Europe/Berlin).
 Wandle die Nachricht in Buchungen um. Mehrere Ausgaben in einer Nachricht sind mehrere Einträge.
@@ -169,7 +154,7 @@ const WERKZEUG_BELEG = {
         type: "array", items: {
           type: "object", properties: {
             text: { type: "string" }, betrag: { type: "number", description: "negativ bei Pfand/Rabatt" },
-            kategorie: { type: "string", enum: L.AUSGABE_KATEGORIEN },
+            kategorie: { type: "string", enum: [...L.AUSGABE_KATEGORIEN, "unklar"] },
           }, required: ["text", "betrag", "kategorie"],
         },
       },
@@ -180,11 +165,13 @@ const WERKZEUG_BELEG = {
 };
 
 async function belegLesen(bild: Uint8Array, mime: string, ctx: Kontext) {
-  const regeln = ctx.regeln.slice(0, 40).map((r) => `${r.haendler} → ${r.kategorie}`).join("; ");
+  const artikel = ctx.regeln.filter((r) => r.art === "artikel").slice(0, 80)
+    .map((r) => `${r.haendler} → ${r.kategorie}`).join("; ");
   const quelle = { type: "base64", media_type: mime, data: encodeBase64(bild) };
   const teil = mime === "application/pdf" ? { type: "document", source: quelle } : { type: "image", source: quelle };
   return await claude(
-    `Lies deutsche Kassenbons exakt aus. Heute ist ${heute()}.\n${L.KATEGORIE_REGELN}\nGelernte Zuordnungen: ${regeln || "keine"}.`,
+    `Lies deutsche Kassenbons exakt aus. Heute ist ${heute()}.\n${L.KATEGORIE_REGELN}\n${L.BELEG_REGELN}\n` +
+      `Gelernte Artikel-Regeln: ${artikel || "keine"}.`,
     [teil, { type: "text", text: "Bitte erfassen." }], WERKZEUG_BELEG);
 }
 
@@ -234,11 +221,16 @@ async function buchen(ctx: Kontext, e: L.Eintrag): Promise<L.Antwort> {
   if (error) throw error;
   if (e.beleg_id) {
     const id = data.find((z: { typ: string }) => z.typ === e.art)?.id;
-    await db.from("fin_beleg_positionen").update({ buchung_id: id })
-      .eq("user_id", ctx.uid).eq("beleg_id", e.beleg_id).eq("kategorie", e.kategorie);
+    let q = db.from("fin_beleg_positionen").update({ buchung_id: id, kategorie: e.kategorie })
+      .eq("user_id", ctx.uid).eq("beleg_id", e.beleg_id);
+    q = e.artikel ? q.eq("text", e.artikel) : q.eq("kategorie", e.kategorie);
+    await q;
   }
-  // Lernen: Haendler -> Kategorie und Topf
-  if (e.haendler) {
+  if (e.artikel) {
+    // Lernen je Artikel ("L&M Blue" -> Freizeit), nicht je Geschaeft
+    await artikelLernen(ctx, e.artikel, e.kategorie!);
+  } else if (e.haendler && !e.beleg_id) {
+    // Lernen: Haendler -> Kategorie und Topf (bei Bons nicht: dort entscheiden die Artikel)
     await db.from("fin_haendler_regeln").upsert({
       user_id: ctx.uid, haendler: e.haendler.trim().slice(0, 120), kategorie: e.kategorie, topf_id: topf.id,
       art: e.art, geaendert_am: new Date().toISOString(),
@@ -247,8 +239,10 @@ async function buchen(ctx: Kontext, e: L.Eintrag): Promise<L.Antwort> {
       ...ctx.regeln.filter((r) => L.schluessel(r.haendler) !== L.schluessel(e.haendler))];
   }
   const pfeil = e.art === "ausgabe" ? "→" : "←";
-  const text = `${e.haendler} · ${L.eur(e.betrag)} ${pfeil} ${e.kategorie} (${topfLabel(ctx, topf)}) · ${L.datumDe(e.datum)}`;
-  await letzteMerken(ctx, { typ: "buchung", gruppe, text, art: e.art, haendler: e.haendler, kategorie: e.kategorie, topf_id: topf.id });
+  const wer = e.artikel ? `${e.artikel} (${e.haendler})` : e.haendler;
+  const text = `${wer} · ${L.eur(e.betrag)} ${pfeil} ${e.kategorie} (${topfLabel(ctx, topf)}) · ${L.datumDe(e.datum)}`;
+  await letzteMerken(ctx, { typ: "buchung", gruppe, text, art: e.art, haendler: e.haendler, kategorie: e.kategorie,
+    topf_id: topf.id, beleg_id: e.beleg_id ?? null, datum: e.datum });
   return {
     text: `✅ ${text}${finanziert ? "\n💳 aus dem Sparbuch finanziert" : ""}`,
     knoepfe: [[{ text: "↩️ Rückgängig", data: `u|${gruppe}` }]],
@@ -272,12 +266,14 @@ async function weiter(ctx: Kontext, e: L.Eintrag, offenId?: string): Promise<L.A
   if (was === "kategorie") {
     optionen = e.art === "einnahme" ? L.EINNAHME_KATEGORIEN
       : ["Essen", "Freizeit", "Gesundheit & Pflege", "Kleidung", "Bildung", "Geschenke", "Auto", "Abos & Verträge"];
-    frage = `❓ ${e.haendler} · ${L.eur(e.betrag)} – welche Kategorie?`;
+    frage = e.artikel
+      ? `❓ ${e.artikel} (${e.haendler}) · ${L.eur(e.betrag)} – welche Kategorie? Ich merke es mir für künftige Bons.`
+      : `❓ ${e.haendler} · ${L.eur(e.betrag)} – welche Kategorie?`;
   } else {
     const k = L.kandidaten(ctx.toepfe, e.art, e.kategorie ?? null, ctx.standardKonto);
     if (!k.length) return { text: `⚠️ Kein passender Topf für ${e.kategorie} gefunden – bitte im Tool buchen.` };
     optionen = k.map((t) => t.id);
-    frage = `❓ ${e.haendler} · ${L.eur(e.betrag)} · ${e.kategorie} – aus welchem Topf?`;
+    frage = `❓ ${e.artikel ? `${e.artikel} (${e.haendler})` : e.haendler} · ${L.eur(e.betrag)} · ${e.kategorie} – aus welchem Topf?`;
   }
   const eintrag = { ...e, _optionen: optionen, _was: was };
   let id = offenId;
@@ -307,7 +303,50 @@ async function rueckgaengig(ctx: Kontext, aktion: Record<string, unknown> | unde
   return { text: `🗑️ Gelöscht: ${aktion.text}` };
 }
 
-async function korrigieren(ctx: Kontext, k: { kategorie?: string | null; topf?: string | null }): Promise<L.Antwort> {
+async function artikelLernen(ctx: Kontext, artikel: string, kategorie: string) {
+  await db.from("fin_haendler_regeln").upsert({
+    user_id: ctx.uid, haendler: artikel.trim().slice(0, 120), kategorie, topf_id: null, art: "artikel",
+    geaendert_am: new Date().toISOString(),
+  }, { onConflict: "user_id,haendler" });
+  ctx.regeln = [{ haendler: artikel, kategorie, topf_id: null, art: "artikel" },
+    ...ctx.regeln.filter((r) => L.schluessel(r.haendler) !== L.schluessel(artikel))];
+}
+
+/** "L&M war Freizeit": Artikel des letzten Bons in eine andere Kategorie verschieben und merken. */
+async function artikelKorrigieren(ctx: Kontext, artikel: string, kategorie: string): Promise<L.Antwort> {
+  const a = ctx.letzte.find((x) => x.typ === "buchung" && x.beleg_id);
+  if (!a) return { text: "Ich finde keinen gescannten Bon, in dem ich den Artikel ändern könnte." };
+  const { data: pos } = await db.from("fin_beleg_positionen").select("id,text,betrag,buchung_id,kategorie")
+    .eq("user_id", ctx.uid).eq("beleg_id", a.beleg_id as string).ilike("text", `%${artikel.trim()}%`);
+  const treffer = (pos ?? []).filter((p: { kategorie: string }) => p.kategorie !== kategorie);
+  if (!treffer.length) return { text: `Im letzten Bon finde ich „${artikel}“ nicht (oder er ist schon ${kategorie}).` };
+  const summe = Math.round(treffer.reduce((s: number, p: { betrag: number }) => s + Number(p.betrag), 0) * 100) / 100;
+  // Betrag aus den bisherigen Buchungen herausnehmen
+  const jeBuchung = new Map<string, number>();
+  treffer.forEach((p: { buchung_id: string | null; betrag: number }) => {
+    if (p.buchung_id) jeBuchung.set(p.buchung_id, (jeBuchung.get(p.buchung_id) ?? 0) + Number(p.betrag));
+  });
+  for (const [id, teil] of jeBuchung) {
+    const { data: b } = await db.from("fin_buchungen").select("betrag").eq("id", id).eq("user_id", ctx.uid).maybeSingle();
+    if (!b) continue;
+    const neu = Math.round((Number(b.betrag) + teil) * 100) / 100;
+    if (Math.abs(neu) < 0.005) await db.from("fin_buchungen").delete().eq("id", id).eq("user_id", ctx.uid);
+    else await db.from("fin_buchungen").update({ betrag: neu }).eq("id", id).eq("user_id", ctx.uid);
+  }
+  const text = treffer[0].text as string;
+  await artikelLernen(ctx, text, kategorie);
+  const e = L.aufloesen({
+    art: "ausgabe", haendler: String(a.haendler), betrag: summe, datum: String(a.datum ?? heute()),
+    kategorie, beleg_id: a.beleg_id as string, artikel: text,
+  }, ctx.toepfe, ctx.regeln);
+  const weiterAntwort = await weiter(ctx, e);
+  return { ...weiterAntwort, text: `✏️ ${text} → ${kategorie} verschoben und gemerkt.\n${weiterAntwort.text}` };
+}
+
+async function korrigieren(ctx: Kontext, k: { kategorie?: string | null; topf?: string | null; artikel?: string | null }): Promise<L.Antwort> {
+  if (k.artikel && k.kategorie && L.AUSGABE_KATEGORIEN.includes(k.kategorie)) {
+    return await artikelKorrigieren(ctx, k.artikel, k.kategorie);
+  }
   const a = ctx.letzte.find((x) => x.typ === "buchung");
   if (!a) return { text: "Es gibt keine Bot-Buchung, die ich korrigieren könnte." };
   const alterTopf = ctx.toepfe.find((t) => t.id === a.topf_id)!;
@@ -353,10 +392,27 @@ async function nachricht(uid: string, text: string | null, bild?: { daten: Uint8
       eintraege = [{ art: "tankung", haendler: b.haendler, betrag: b.summe, datum, preis_pro_liter: b.tankung.preis_pro_liter }];
       antworten.push({ text: "ℹ️ Tankbeleg erkannt – den Kilometerstand trägst du bitte in FuelBudget nach (oder schreib ihn mir gleich mit)." });
     } else {
-      eintraege = L.belegGruppen(b.positionen ?? []).map((g) => ({
-        art: "ausgabe" as const, haendler: b.haendler, betrag: g.betrag, datum, kategorie: g.kategorie, beleg_id: beleg?.id ?? null,
-      }));
-      antworten.push({ text: `🧾 ${b.haendler} · ${L.eur(b.summe)} · ${(b.positionen ?? []).length} Positionen erkannt` });
+      const auf = L.belegAufteilen(b.positionen ?? [], ctx.regeln);
+      if (beleg) {
+        // gelernte Artikel-Regeln auch in den gespeicherten Positionen nachziehen
+        for (const r of ctx.regeln.filter((x) => x.art === "artikel")) {
+          await db.from("fin_beleg_positionen").update({ kategorie: r.kategorie })
+            .eq("user_id", uid).eq("beleg_id", beleg.id).ilike("text", r.haendler);
+        }
+      }
+      eintraege = [
+        ...auf.gruppen.map((g) => ({
+          art: "ausgabe" as const, haendler: b.haendler, betrag: g.betrag, datum, kategorie: g.kategorie, beleg_id: beleg?.id ?? null,
+        })),
+        ...auf.unklar.map((u) => ({
+          art: "ausgabe" as const, haendler: b.haendler, betrag: u.betrag, datum, kategorie: null, beleg_id: beleg?.id ?? null,
+          artikel: u.text,
+        })),
+      ];
+      antworten.push({
+        text: `🧾 ${b.haendler} · ${L.eur(b.summe)} · ${(b.positionen ?? []).length} Positionen\n${L.aufteilungText(auf)}\n` +
+          "Falsch einsortiert? Schreib z. B. „Zigaretten waren Freizeit“.",
+      });
     }
   } else if (text) {
     const r = await verstehen(text, ctx);
@@ -391,7 +447,10 @@ async function knopf(uid: string, data: string): Promise<L.Antwort[]> {
   const e = offen.eintrag as L.Eintrag & { _optionen: string[] };
   const wahl = e._optionen[Number(idx)];
   let neu: L.Eintrag = { ...e };
-  if (art === "k") neu = L.aufloesen({ ...neu, kategorie: wahl }, ctx.toepfe, ctx.regeln);
+  if (art === "k") {
+    if (e.artikel && L.AUSGABE_KATEGORIEN.includes(wahl)) await artikelLernen(ctx, e.artikel, wahl);
+    neu = L.aufloesen({ ...neu, kategorie: wahl }, ctx.toepfe, ctx.regeln);
+  }
   if (art === "t") neu.topf_id = wahl;
   return [await weiter(ctx, neu, id)];
 }

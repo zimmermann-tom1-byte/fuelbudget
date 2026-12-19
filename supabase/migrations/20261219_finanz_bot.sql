@@ -47,3 +47,8 @@ end $$;
 
 -- Letzte Bot-Aktionen (fuer "Rueckgaengig" und Korrekturen wie "war Freizeit")
 alter table public.fin_bot add column if not exists letzte jsonb not null default '[]'::jsonb;
+
+-- Artikel-Regeln (z. B. "L&M Blue" -> Freizeit) fuer die Aufteilung von Kassenbons
+alter table public.fin_haendler_regeln drop constraint if exists fin_haendler_regeln_art_check;
+alter table public.fin_haendler_regeln add constraint fin_haendler_regeln_art_check
+    check (art in ('ausgabe', 'einnahme', 'artikel'));
