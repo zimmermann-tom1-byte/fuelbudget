@@ -154,6 +154,8 @@ def bauen():
     st.dataframe = dataframe
     st.data_editor = lambda data, **k: data.copy()
     st.file_uploader = lambda label, **k: _wert(k.get("key"), label, None)
+    st.chat_input = lambda placeholder=None, **k: _wert(k.get("key"), placeholder, None)
+    st.chat_message = lambda *a, **k: _Ctx(st)
     st.spinner = lambda *a, **k: _Ctx(st)
     st.SECRETS = {}
     st.secrets = st.SECRETS
