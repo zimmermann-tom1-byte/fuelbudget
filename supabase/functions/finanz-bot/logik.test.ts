@@ -16,9 +16,9 @@ test("gelernte Regel liefert Kategorie und Topf", () => {
 });
 
 test("ohne Regel wird nach dem Topf gefragt, passende Sparte zuerst", () => {
-  const e = L.aufloesen({ art: "ausgabe", haendler: "Hexe", betrag: 28, datum: "2026-12-19", kategorie: "Freizeit" }, toepfe, []);
+  const e = L.aufloesen({ art: "ausgabe", haendler: "dm", betrag: 4, datum: "2026-12-19", kategorie: "Gesundheit & Pflege" }, toepfe, []);
   assert.equal(L.fehlt(e), "topf");
-  const k = L.kandidaten(toepfe, "ausgabe", "Freizeit", "aus").map((t) => t.id);
+  const k = L.kandidaten(toepfe, "ausgabe", "Gesundheit & Pflege", "aus").map((t) => t.id);
   assert.deepEqual([...k.slice(0, 2)].sort(), ["essen", "frei"]);
   assert.ok(k.includes("spar") && k.includes("lohn"));
 });
@@ -61,4 +61,30 @@ test("Beleg: eine Buchung je Kategorie, Pfand verrechnet", () => {
 test("Fixkosten-Toepfe anderer Konten tauchen bei Ausgaben nicht auf", () => {
   const k = L.kandidaten(toepfe, "ausgabe", "Gesundheit & Pflege", "aus").map((t) => t.id);
   assert.ok(!k.includes("friseur"));
+});
+
+test("gleichnamiger Topf wird ohne Rueckfrage genommen", () => {
+  const e = L.aufloesen({ art: "ausgabe", haendler: "Bäcker", betrag: 0.8, datum: "2026-12-19", kategorie: "Essen" }, toepfe, []);
+  assert.equal(e.topf_id, "essen"); assert.equal(L.fehlt(e), null);
+});
+
+test("Beleg: Artikel-Regeln, Buendelung und Unklares je Artikel", () => {
+  const regeln = [{ haendler: "L&M Blue", kategorie: "Freizeit", topf_id: null, art: "artikel" }];
+  const a = L.belegAufteilen([
+    { text: "Radieschen", betrag: 0.59, kategorie: "Essen" }, { text: "Clementinen", betrag: 2.49, kategorie: "Essen" },
+    { text: "L&M Blue", betrag: 3.5, kategorie: "Essen" }, { text: "L&M Blue", betrag: 3.5, kategorie: "Essen" },
+    { text: "Dornfelder", betrag: 0.99, kategorie: "unklar" },
+  ], regeln);
+  assert.deepEqual(a.gruppen.map((g) => [g.kategorie, g.betrag]), [["Essen", 3.08], ["Freizeit", 7]]);
+  assert.deepEqual(a.unklar, [{ text: "Dornfelder", betrag: 0.99, anzahl: 1 }]);
+  assert.equal(L.aufteilungText(a), "Essen 3,08 € (Radieschen, Clementinen)\nFreizeit 7,00 € (2× L&M Blue)\n❓ Dornfelder 0,99 €");
+});
+
+test("Bon-Artikel nutzt nie die Regel des Geschaefts", () => {
+  const regeln = [{ haendler: "E-Center", kategorie: "Essen", topf_id: "essen", art: "ausgabe" }];
+  const e = L.aufloesen({ art: "ausgabe", haendler: "E-Center", betrag: 0.99, datum: "2026-12-19", artikel: "Dornfelder" }, toepfe, regeln);
+  assert.equal(L.fehlt(e), "kategorie");
+  const gelernt = [...regeln, { haendler: "dornfelder", kategorie: "Freizeit", topf_id: null, art: "artikel" }];
+  const e2 = L.aufloesen({ art: "ausgabe", haendler: "E-Center", betrag: 0.99, datum: "2026-12-19", artikel: "Dornfelder" }, toepfe, gelernt);
+  assert.equal(e2.kategorie, "Freizeit"); assert.equal(e2.topf_id, "frei");
 });

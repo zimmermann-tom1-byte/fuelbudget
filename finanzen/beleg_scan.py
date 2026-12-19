@@ -30,7 +30,7 @@ eur = b.eur
 
 KATEGORIE_REGELN = """Kategorien (genau eine je Position):
 - Essen: Lebensmittel-Einkauf (Supermarkt, Discounter, Bäcker), Mensa, Kantine, Snack-Automat
-- Freizeit: Restaurant, Café, Fast Food (McDonald's, Subway, Burger King IMMER Freizeit), Bar, Kino, Ausflüge, Urlaub
+- Freizeit: Restaurant, Café, Fast Food (McDonald's, Subway, Burger King IMMER Freizeit), Bar, Kino, Ausflüge, Urlaub, Tabak und Zigaretten (IMMER Freizeit)
 - Gesundheit & Pflege: Drogerie, Hygiene, Kosmetik, Medikamente, Haushalts- und Putzmittel
 - Kleidung: Kleidung, Schuhe, Unterwäsche
 - Bildung: Bücher, Fachbücher, Schreibwaren, Zeitungen, Lernmaterial

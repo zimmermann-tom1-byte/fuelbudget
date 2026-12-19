@@ -75,7 +75,9 @@ c3.metric("⚠️ fehlen im Tool", len(fehlt), delta=eur(float(-fehlt["betrag"].
 # --- FEHLENDE KARTENZAHLUNGEN -------------------------------------------------------------
 if not fehlt.empty:
     st.markdown("### Fehlen im Tool")
-    regeln = dict(zip(daten.laden("haendler_regeln")["haendler"], daten.laden("haendler_regeln")["kategorie"]))
+    _r = daten.laden("haendler_regeln")
+    _r = _r[_r["art"].fillna("ausgabe") == "ausgabe"] if "art" in _r.columns else _r   # keine Bon-Artikel
+    regeln = dict(zip(_r["haendler"], _r["kategorie"]))
     fehlt["Kategorie"] = [csv_abgleich.kategorie_vorschlag(h, m, regeln) for h, m in zip(fehlt["haendler"], fehlt["mcc"])]
     fehlt["Übernehmen"] = fehlt["Kategorie"].notna() & (fehlt["Kategorie"] != "Auto")
     tabelle = pd.DataFrame({
