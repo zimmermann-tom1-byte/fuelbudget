@@ -106,7 +106,7 @@ AUSGABE_KATEGORIEN = [
     "Essen", "Freizeit", "Auto", "Wohnen", "Abos & Verträge", "Mitgliedschaften", "Versicherungen",
     "Gesundheit & Pflege", "Kleidung", "Bildung", "Geschenke", "Verbindlichkeiten", "Investment",
 ]
-EINNAHME_KATEGORIEN = ["Gehalt", "Zinsen & Dividenden", "Erstattung", "Verkauf", "Sonstiges"]
+EINNAHME_KATEGORIEN = ["Gehalt", "Geschenk", "Zinsen & Dividenden", "Erstattung", "Verkauf", "Sonstiges"]
 
 FREI = "frei"  # Platzhalter fuer "kein Topf" in Tabellen
 

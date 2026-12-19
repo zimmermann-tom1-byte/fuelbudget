@@ -91,3 +91,42 @@ def test_strukturbruch_ignoriert_alte_ausgaben():
     p = forecast.ausgaben_prognose(df, pd.Timestamp("2027-01-20"), 235.0, ab="2026-12-07")
     assert p["basis_woche"] < 60                        # die teuren Wochen vor dem Umzug zaehlen nicht
     assert p["weekly"].index.min() == pd.Timestamp("2026-12-07")
+
+
+def _tank_wochen(ab, wochen, betrag):
+    return pd.Series(betrag, index=pd.date_range(ab, periods=wochen, freq="7D"))
+
+
+def test_fuel_bruch_erst_alte_prognose_dann_neue_wochen():
+    alt = _tank_wochen("2026-06-01", 26, 100.0)                 # vor dem Umzug: 100 €/Woche
+    neu2 = pd.concat([alt, _tank_wochen("2026-11-30", 2, 50.0)])
+    b, phase, n = forecast.basis_nach_bruch(neu2, "2026-12-01")
+    assert (phase, n, len(b)) == ("vorher", 2, 28)             # erste Wochen: alte Basis bleibt
+    neu5 = pd.concat([alt, _tank_wochen("2026-11-30", 5, 50.0)])
+    b, phase, n = forecast.basis_nach_bruch(neu5, "2026-12-01")
+    assert (phase, n) == ("uebergang", 5) and b.mean() == 50.0
+    _, mode, _, _, puffer, _ = forecast.bruch_parameter(b, phase)
+    assert (mode, puffer) == ("SMA", forecast.UEBERGANG_PUFFER)
+    neu14 = pd.concat([alt, _tank_wochen("2026-11-30", 14, 50.0)])
+    assert forecast.basis_nach_bruch(neu14, "2026-12-01")[1] == "auto"
+
+
+def test_monatsprognose_mit_bruch_senkt_budget():
+    tage = list(pd.date_range("2026-06-01", "2026-11-29", freq="7D")) + list(pd.date_range("2026-12-01", "2027-01-20", freq="7D"))
+    betraege = [100.0 if t < pd.Timestamp("2026-12-01") else 50.0 for t in tage]
+    df = pd.DataFrame({"date": tage, "amount": betraege})
+    ohne = forecast.monatsprognose(df, pd.Timestamp("2027-01-25"))
+    mit = forecast.monatsprognose(df, pd.Timestamp("2027-01-25"), "2026-12-01")
+    assert mit["monat"] == pytest.approx(50 * 52 / 12) and ohne["monat"] > mit["monat"]
+
+
+def test_csv_abgleich_fasst_mehrere_kartenzahlungen_zusammen():
+    from finanzen import csv_abgleich
+    karte = pd.DataFrame({"datum": pd.to_datetime(["2026-11-02", "2026-11-02", "2026-11-03"]),
+                          "betrag": [-2.00, -1.90, -12.50], "haendler": ["Stwdo", "Stwdo", "Rewe"],
+                          "mcc": ["", "", ""], "ref": ["a", "b", "c"]})
+    bu = pd.DataFrame({"id": ["x", "y"], "konto_id": ["k", "k"], "typ": ["ausgabe", "ausgabe"],
+                       "datum": pd.to_datetime(["2026-11-02", "2026-11-05"]), "betrag": [-3.90, -12.50],
+                       "beschreibung": ["Mensa", "Rewe"], "beleg_id": [None, None]})
+    k, uebrig = csv_abgleich.abgleichen(karte, bu, "k")
+    assert list(k["buchung"]) == ["x", "x", "y"] and uebrig.empty

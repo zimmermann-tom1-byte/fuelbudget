@@ -8,7 +8,8 @@ verteilen, Abgleich, Stammdaten – keine Ausgaben). Die Sparten handeln:
 - depot.py        Vermoegen nach Klasse, Depot-Rendite
 - kleidung.py, bildung.py, geschenke.py
 Holding-Seiten: vermoegen.py (Uebersicht), kapital.py (Lohn verteilen),
-buchungen.py (Einnahmen, Umbuchungen, Abgleich), verwaltung.py (Konten & Toepfe).
+buchungen.py (Einnahmen, Umbuchungen, Abgleich), abgleich.py (CSV-Abgleich der Karte),
+belege.py (gescannte Belege), verwaltung.py (Konten & Toepfe).
 """
 
 import importlib
@@ -17,13 +18,14 @@ import streamlit as st
 
 import anmeldung
 import forecast
-from finanzen import autokosten, berechnung, daten, prognose_ui, sparte_ui, sparten, zwei_faktor
+from finanzen import autokosten, beleg_scan, berechnung, csv_abgleich, daten, prognose_ui, sparte_ui, sparten, zwei_faktor
 
 # Streamlit Cloud laedt nach einem git-Update nur app.py neu; bereits
 # importierte Hilfsmodule bleiben sonst in alter Version im Speicher
 # (-> ImportError bei neuen Funktionen). Reload kostet praktisch nichts.
 # Reihenfolge: erst Module ohne Abhaengigkeiten, dann die, die sie nutzen.
-for _modul in (forecast, anmeldung, berechnung, sparten, daten, zwei_faktor, prognose_ui, sparte_ui, autokosten):
+for _modul in (forecast, anmeldung, berechnung, sparten, daten, zwei_faktor, prognose_ui, sparte_ui, csv_abgleich,
+               beleg_scan, autokosten):
     importlib.reload(_modul)
 
 # --- PAGE CONFIGURATION (muss der erste Streamlit-Aufruf sein) ---
@@ -66,6 +68,8 @@ if anmeldung.finanzen_freigeschaltet():
             st.Page("seiten/vermoegen.py", title="Übersicht", icon="🏛️", url_path="vermoegen", default=True),
             st.Page("seiten/kapital.py", title="Kapital verteilen", icon="💶", url_path="kapital"),
             st.Page("seiten/buchungen.py", title="Buchungen & Abgleich", icon="🧾", url_path="buchungen"),
+            st.Page("seiten/abgleich.py", title="Karten-Abgleich", icon="📄", url_path="abgleich"),
+            st.Page("seiten/belege.py", title="Belege", icon="📎", url_path="belege"),
             st.Page("seiten/verwaltung.py", title="Konten & Töpfe", icon="🗂️", url_path="verwaltung"),
         ],
         "Sparten": [

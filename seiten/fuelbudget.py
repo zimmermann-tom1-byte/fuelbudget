@@ -15,9 +15,10 @@ import plotly.graph_objects as go
 import streamlit as st
 
 import anmeldung
-from finanzen import autokosten, prognose_ui
+from finanzen import autokosten, beleg_scan, prognose_ui
 from forecast import (
-    auto_select, complete_weeks, forecast_trend, km_conflict, verbrauch_intervalle, weekly_amounts,
+    AUTO_HORIZONT, AUTO_MIN_TRAIN, UEBERGANG_MIN_WOCHEN, basis_nach_bruch, bruch_parameter, complete_weeks,
+    forecast_trend, km_conflict, verbrauch_intervalle, weekly_amounts,
 )
 
 TZ = ZoneInfo("Europe/Berlin")  # Streamlit Cloud laeuft in UTC
@@ -67,8 +68,20 @@ def _oel_laden():
         return {"ok": False, "error": str(exc)}
 
 
+def _fuel_einst_laden():
+    try:
+        res = supabase.table("fuel_einstellungen").select("*").limit(1).execute()
+        return res.data[0] if res.data else {}
+    except Exception:  # Tabelle (noch) nicht vorhanden: ohne Strukturbruch weiter
+        return {}
+
+
 def load_data():
     return _aus_cache("_cache_transaktionen", _transaktionen_laden)
+
+
+def load_fuel_einstellungen():
+    return _aus_cache("_cache_fuel_einst", _fuel_einst_laden)
 
 
 def load_oil_settings():
@@ -80,6 +93,8 @@ def nach_schreibzugriff(meldung: str):
     (Ein st.success() direkt vor st.rerun() ist nie zu sehen.)"""
     st.session_state.pop("_cache_transaktionen", None)
     st.session_state.pop("_cache_oel", None)
+    st.session_state.pop("_cache_fuel_einst", None)
+    st.session_state.pop("_fin_cache_kraftstoff_prognose", None)
     st.session_state["flash"] = meldung
     st.rerun()
 
@@ -94,12 +109,17 @@ st.title("FuelBudget 🚗⛽")
 st.caption("Präzise Kraftstoffbudgetierung & Verbrauchsanalyse")
 
 st.sidebar.header("Neuer Tankvorgang")
+# Tankbeleg scannen (nur mit Finanzfreischaltung): fuellt das Formular darunter vor
+tank_scan = beleg_scan.tank_scan_sidebar(heute)
+# Startwerte ueber session_state (damit der Scan sie vorbelegen kann)
+for _key, _default in (("tank_datum", heute.date()), ("tank_betrag", 0.0), ("tank_km", None), ("tank_preis", None)):
+    st.session_state.setdefault(_key, _default)
 with st.sidebar.form("add_transaction_form", clear_on_submit=True):
-    new_date = st.date_input("Datum", value=heute.date(), format="DD.MM.YYYY")
-    new_amount = st.number_input("Gesamtbetrag (€)", min_value=0.0, step=0.01, format="%.2f")
-    new_km = st.number_input("Kilometerstand (optional)", min_value=0.0, step=1.0, format="%.0f", value=None)
+    new_date = st.date_input("Datum", format="DD.MM.YYYY", key="tank_datum")
+    new_amount = st.number_input("Gesamtbetrag (€)", min_value=0.0, step=0.01, format="%.2f", key="tank_betrag")
+    new_km = st.number_input("Kilometerstand (optional)", min_value=0.0, step=1.0, format="%.0f", key="tank_km")
     new_preis_pro_liter = st.number_input(
-        "Preis pro Liter (€/l, optional)", min_value=0.0, step=0.001, format="%.3f", value=None,
+        "Preis pro Liter (€/l, optional)", min_value=0.0, step=0.001, format="%.3f", key="tank_preis",
         help="In Euro angeben, z. B. 1,75 – nicht in Cent (die Tankstellenanzeige zeigt oft 175,0 Cent)."
     )
     submitted = st.form_submit_button("Transaktion speichern")
@@ -181,6 +201,26 @@ Faustregel: K ≈ 2 / (Anzahl Wochen + 1). K = 0,15 entspricht also grob den let
 
 window = None if window_option in (None, "Alle") else int(window_option)
 
+# --- STRUKTURBRUCH (Umzug, neuer Job) ---
+fuel_einst = load_fuel_einstellungen()
+bruch_ab = pd.to_datetime(fuel_einst.get("prognose_ab")) if fuel_einst.get("prognose_ab") else None
+with st.sidebar.expander("🔀 Strukturbruch (Umzug, neuer Job)", expanded=False):
+    st.caption(
+        f"Ab diesem Datum hat sich dein Fahrverhalten dauerhaft geändert. Die ersten {UEBERGANG_MIN_WOCHEN} "
+        "Wochen läuft die bisherige Prognose weiter, danach zählen nur noch die neuen Wochen – "
+        "du musst nichts eingeben. Gilt nur im Modus „Automatisch“."
+    )
+    bruch_neu = st.date_input("Geändert ab", value=(bruch_ab or heute).date(), format="DD.MM.YYYY",
+                              key="bruch_datum")
+    b1, b2 = st.columns(2)
+    if b1.button("Speichern", key="bruch_speichern", width="stretch"):
+        supabase.table("fuel_einstellungen").upsert(
+            {"user_id": USER_ID, "prognose_ab": str(bruch_neu)}, on_conflict="user_id").execute()
+        nach_schreibzugriff(f"Strukturbruch ab {bruch_neu:%d.%m.%Y} gespeichert.")
+    if bruch_ab is not None and b2.button("Entfernen", key="bruch_entfernen", width="stretch"):
+        supabase.table("fuel_einstellungen").update({"prognose_ab": None}).eq("user_id", USER_ID).execute()
+        nach_schreibzugriff("Strukturbruch entfernt.")
+
 # Neue Transaktion direkt in Supabase speichern
 vorhandene_km = df["km_stand"].dropna()
 letzter_km_stand = vorhandene_km.max() if not vorhandene_km.empty else None
@@ -204,8 +244,12 @@ if submitted:
             "amount": float(new_amount),
             "km_stand": float(new_km) if new_km is not None else None,
             "preis_pro_liter": float(new_preis_pro_liter) if new_preis_pro_liter is not None else None,
+            "location": (tank_scan or {}).get("haendler") or None,
         }).execute()
-        nach_schreibzugriff("Transaktion dauerhaft in der Cloud gespeichert!")
+        meldung = "Transaktion dauerhaft in der Cloud gespeichert!"
+        if tank_scan:
+            meldung += beleg_scan.tank_scan_abschliessen(tank_scan, new_date, new_amount)
+        nach_schreibzugriff(meldung)
     else:
         st.sidebar.error("Bitte einen Betrag größer 0 eingeben.")
 
@@ -220,16 +264,11 @@ if basis.empty:
     basis = weekly
 
 auto_result = None
+bruch_phase, bruch_wochen = "ohne", 0
 if auto:
-    auto_result = auto_select(basis)
-    if auto_result is not None:
-        eff_mode, window = auto_result["mode"], auto_result["window"]
-        k_factor, buffer_pct = auto_result["k"], auto_result["puffer"]
-        modus_text = f"Auto: {auto_result['label']}"
-    else:
-        # Zu wenig Historie fuer einen fairen Test: bewaehrter Standard
-        eff_mode, window, k_factor, buffer_pct = "EMA", None, 0.15, 10
-        modus_text = "Auto: Standard EMA, K = 0.15"
+    basis, bruch_phase, bruch_wochen = basis_nach_bruch(basis, bruch_ab)
+    # Zu wenig Historie fuer einen fairen Test: bewaehrter Standard (EMA, K = 0.15, 10 %)
+    auto_result, eff_mode, window, k_factor, buffer_pct, modus_text = bruch_parameter(basis, bruch_phase)
 else:
     eff_mode = mode
     modus_text = mode if mode == "EMA" else f"{mode}, {window_option if window else 'alle'} Wo."
@@ -281,6 +320,12 @@ with col2:
 with col3:
     st.metric(label="Gesamtausgaben", value=f"{amounts.sum():.2f} €", delta=f"{n_samples} Tankungen")
 
+if auto and bruch_phase == "vorher":
+    st.info(f"🔀 Strukturbruch am {bruch_ab:%d.%m.%Y}: Noch {UEBERGANG_MIN_WOCHEN - bruch_wochen} Woche(n), dann rechnet "
+            "die Prognose nur noch mit deinen neuen Wochen. Bis dahin läuft die bisherige Prognose weiter.")
+elif auto and bruch_phase in ("uebergang", "auto"):
+    st.caption(f"🔀 Gerechnet wird nur mit den {bruch_wochen} Wochen seit dem Strukturbruch am {bruch_ab:%d.%m.%Y}.")
+
 # Plausibilitaetscheck: Passt das bisherige Monatstempo zur Prognose? Erst ab
 # dem 10. Tag, vorher ist eine einzelne Tankung zu dominant.
 basis_monat = base_forecast * 52 / 12
@@ -301,7 +346,13 @@ if heute.day >= 10 and basis_monat > 0:
 # --- TRANSPARENZ: SO ARBEITET DIE AUTOMATIK ---
 if auto:
     with st.expander("🔍 So arbeitet die Automatik – gewählte Parameter & Begründung"):
-        prognose_ui.automatik_fenster(auto_result, len(basis), "Fahrverhalten")
+        if bruch_phase == "uebergang":
+            ersatz = (f"**Übergang nach dem Strukturbruch:** {bruch_wochen} Wochen seit dem "
+                      f"{bruch_ab:%d.%m.%Y} – genug für einen Durchschnitt, für den Rückblick-Test braucht es "
+                      f"{AUTO_MIN_TRAIN + AUTO_HORIZONT}. Bis dahin: Durchschnitt der neuen Wochen + {buffer_pct} % Puffer.")
+        else:
+            ersatz = None
+        prognose_ui.automatik_fenster(auto_result, len(basis), "Fahrverhalten", ersatz)
 
 # --- VISUALISIERUNG (PLOTLY CHART) ---
 st.markdown("### Ausgabenverlauf & Prognosemodelle")

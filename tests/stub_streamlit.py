@@ -70,6 +70,8 @@ def bauen():
     def _wert(key, label, default):
         if key is not None and key in st.WERTE:
             return st.WERTE[key]
+        if key is not None and key in st.session_state:   # wie Streamlit: Wert aus session_state
+            return st.session_state[key]
         if label in st.WERTE:
             return st.WERTE[label]
         return default
@@ -151,6 +153,10 @@ def bauen():
 
     st.dataframe = dataframe
     st.data_editor = lambda data, **k: data.copy()
+    st.file_uploader = lambda label, **k: _wert(k.get("key"), label, None)
+    st.spinner = lambda *a, **k: _Ctx(st)
+    st.SECRETS = {}
+    st.secrets = st.SECRETS
 
     class Page:
         def __init__(self, pfad, title=None, icon=None, url_path=None, default=False):
@@ -172,7 +178,7 @@ def bauen():
     st.Page, st.navigation, st.NAV_ZIEL = Page, Navigation, None
 
     cc = types.SimpleNamespace()
-    for name in ("NumberColumn", "ProgressColumn", "TextColumn", "DateColumn", "CheckboxColumn"):
+    for name in ("NumberColumn", "ProgressColumn", "TextColumn", "DateColumn", "CheckboxColumn", "SelectboxColumn"):
         setattr(cc, name, lambda *a, **k: None)
     st.column_config = cc
     st.components = types.SimpleNamespace(v1=types.SimpleNamespace(html=noop))

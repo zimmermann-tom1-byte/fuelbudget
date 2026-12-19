@@ -299,7 +299,34 @@ def ausgaben_prognose(df: pd.DataFrame, today: pd.Timestamp, startwert_monat: fl
             "monat": basis_woche * 52 / 12, "label": label}
 
 
-def monatsprognose(df: pd.DataFrame, today: pd.Timestamp) -> dict:
+def basis_nach_bruch(basis: pd.Series, ab) -> tuple[pd.Series, str, int]:
+    """Strukturbruch fuer FuelBudget (Umzug, neuer Job), ganz ohne Eingabe:
+    - weniger als 4 abgeschlossene Wochen seit dem Bruch: alte Prognose laeuft weiter
+      (die ersten Wochen allein waeren zu zufaellig - eine Tankung mehr oder weniger)
+    - ab 4 Wochen: nur noch Wochen seit dem Bruch (Uebergang, Durchschnitt + Puffer)
+    - ab 12 Wochen: volle Automatik auf den neuen Wochen
+    Liefert (basis, phase, wochen_seit_bruch); phase in {"ohne", "vorher", "uebergang", "auto"}."""
+    if ab is None or pd.isna(ab) or basis.empty:
+        return basis, "ohne", 0
+    start = week_start(pd.Series([pd.Timestamp(ab).normalize()])).iloc[0]
+    neu = basis[basis.index >= start]
+    n = len(neu)
+    if n < UEBERGANG_MIN_WOCHEN:
+        return basis, "vorher", n
+    return neu, ("auto" if n >= AUTO_MIN_TRAIN + AUTO_HORIZONT else "uebergang"), n
+
+
+def bruch_parameter(basis: pd.Series, phase: str) -> tuple[dict | None, str, int | None, float | None, int, str]:
+    """Modell fuer FuelBudget nach basis_nach_bruch: (auto, mode, window, k, puffer, label)."""
+    if phase == "uebergang":
+        return None, "SMA", None, None, UEBERGANG_PUFFER, f"Übergang: Durchschnitt seit Umstellung ({len(basis)} Wo.)"
+    auto = auto_select(basis)
+    if auto is not None:
+        return auto, auto["mode"], auto["window"], auto["k"], auto["puffer"], f"Auto: {auto['label']}"
+    return None, "EMA", None, 0.15, 10, "Auto: Standard EMA, K = 0.15"
+
+
+def monatsprognose(df: pd.DataFrame, today: pd.Timestamp, ab=None) -> dict:
     """Erwartete Spritkosten fuer einen typischen Monat (Basis fuers Kraftstoff-Budget).
 
     Gleiche Prognose wie die FuelBudget-Seite im Modus "Automatisch", aber der
@@ -313,11 +340,8 @@ def monatsprognose(df: pd.DataFrame, today: pd.Timestamp) -> dict:
         basis = weekly
     if basis.empty:
         return {"monat": 0.0, "woche": 0.0, "label": "keine Daten"}
-    auto = auto_select(basis)
-    if auto is not None:
-        mode, window, k, puffer, label = auto["mode"], auto["window"], auto["k"], auto["puffer"], auto["label"]
-    else:
-        mode, window, k, puffer, label = "EMA", None, 0.15, 10, "Standard EMA, K = 0.15"
+    basis, phase, _ = basis_nach_bruch(basis, ab)
+    _, mode, window, k, puffer, label = bruch_parameter(basis, phase)
     trend = forecast_trend(basis, mode, window, k or 0.15)
     basis_woche = float(trend.iloc[-1]) if not trend.empty else 0.0
     woche = basis_woche * (1 + puffer / 100.0)

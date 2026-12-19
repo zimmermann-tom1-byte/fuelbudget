@@ -10,7 +10,7 @@ import pandas as pd
 import streamlit as st
 
 from finanzen import berechnung as b
-from finanzen import daten, prognose_ui, sparte_ui, sparten, zwei_faktor
+from finanzen import beleg_scan, csv_abgleich, daten, prognose_ui, sparte_ui, sparten, zwei_faktor
 from forecast import AUTO_HORIZONT, AUTO_MIN_TRAIN, UEBERGANG_MIN_WOCHEN, UEBERGANG_PUFFER
 
 zwei_faktor.sicherstellen()
@@ -48,6 +48,13 @@ for spalte, (_, t) in zip(spalten, toepfe.iterrows()):
     monat = monat[monat["date"].dt.to_period("M") == heute.to_period("M")]
     spalte.metric(f"{t['name']}: noch im Topf", eur(werte.get(t["id"], 0.0)),
                   delta=f"{eur(float(monat['amount'].sum()))} ausgegeben im {heute:%m/%Y}", delta_color="off")
+
+csv_abgleich.erinnerung(heute)
+
+with st.expander("📷 Kassenbon scannen", expanded=bool(st.session_state.get("daily_scan_ergebnis"))):
+    st.caption("Foto vom Bon → die KI liest Positionen und Kategorien → du prüfst und buchst. Gemischte Bons "
+               "(z. B. Lebensmittel + Duschgel) werden automatisch auf die passenden Sparten aufgeteilt.")
+    beleg_scan.scan_bereich(d, heute, "daily_scan", konto_standard=toepfe["konto_id"].iloc[0])
 
 tabs = st.tabs([f"{t['name']}" for _, t in toepfe.iterrows()])
 for tab, (_, t) in zip(tabs, toepfe.iterrows()):

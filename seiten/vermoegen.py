@@ -10,7 +10,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from finanzen import berechnung as b
-from finanzen import daten, sparte_ui, sparten, zwei_faktor
+from finanzen import csv_abgleich, daten, sparte_ui, sparten, zwei_faktor
 
 zwei_faktor.sicherstellen()
 
@@ -23,6 +23,7 @@ konten, toepfe = d["konten"], d["toepfe"]
 
 st.title("DailyFinance 🏛️")
 st.caption("Die Holding: Hier siehst du alle Sparten und verwaltest das Kapital. Gehandelt wird in den Sparten.")
+csv_abgleich.erinnerung(heute)
 
 # --- DATENPRUEFUNG: Buchungen vor dem Startbestand zaehlen doppelt ---------------
 falsch = b.vor_startbestand(d["buchungen"])
