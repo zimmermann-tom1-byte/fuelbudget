@@ -1,8 +1,8 @@
 """Holding: Einnahmen, Tilgungen, Umbuchungen, Kontoabgleich, Liste.
 
 Ausgaben bucht die Holding nicht – das passiert in den Sparten (FuelBudget,
-DailyBudget, Fixkosten, Kleidung, Bildung, Geschenke). Einzige Ausnahme:
-Tilgungen von Verbindlichkeiten (z. B. Geldbusse), die bei der Holding liegen."""
+DailyBudget, Fixkosten, Kleidung, Bildung, Geschenke). Ausnahmen: Tilgungen
+von Verbindlichkeiten (z. B. Geldbusse, PayPal) aus jedem Topf und Spenden."""
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -54,14 +54,16 @@ def _speichern(zeilen, meldung):
 
 
 tab_ein, tab_um, tab_abgleich, tab_liste = st.tabs(
-    ["➕ Einnahme / Tilgung", "🔁 Umbuchung", "🎯 Kontoabgleich", "📋 Alle Buchungen"]
+    ["➕ Einnahme / Tilgung / Spende", "🔁 Umbuchung", "🎯 Kontoabgleich", "📋 Alle Buchungen"]
 )
 
 # --- EINNAHME / AUSGABE -------------------------------------------------------------
 with tab_ein:
-    richtung = st.segmented_control("Art", ["Einnahme", "Tilgung"], default="Einnahme",
+    richtung = st.segmented_control("Art", ["Einnahme", "Tilgung", "Spende"], default="Einnahme",
                                     key="buchung_richtung", label_visibility="collapsed")
-    ist_ausgabe = richtung == "Tilgung"
+    ist_spende = richtung == "Spende"
+    ist_tilgung = richtung == "Tilgung"
+    ist_ausgabe = ist_tilgung or ist_spende
     offene_v = b.verbindlichkeiten_offen(d["verbindlichkeiten"], d["buchungen"])
     offene_v = offene_v[offene_v["offen"] > 0.005] if not offene_v.empty else offene_v
     v_opt = [None] + (list(offene_v["id"]) if not offene_v.empty else [])
@@ -69,26 +71,29 @@ with tab_ein:
                                     {r["id"]: f"{r['name']} (offen {eur(r['offen'])})"
                                      for _, r in offene_v.iterrows()})}
 
-    # Tilgungen nur aus Holding-Toepfen; Einnahmen auf jeden Topf (z. B. Erstattung)
-    ea_opt = [t for t in T_OPT if t in set(sparten.toepfe_der_sparte(toepfe, "holding")["id"])] if ist_ausgabe else T_OPT
-    if ist_ausgabe and (len(v_opt) <= 1 or not ea_opt):
+    # Spenden aus der Holding; Tilgungen und Einnahmen aus/auf jeden Topf
+    ea_opt = [t for t in T_OPT if t in set(sparten.toepfe_der_sparte(toepfe, "holding")["id"])] if ist_spende else T_OPT
+    if ist_tilgung and len(v_opt) <= 1:
         st.info("Keine offene Verbindlichkeit – Ausgaben bucht jede Sparte selbst.")
     with st.form("einnahme_ausgabe_form", clear_on_submit=True):
         t_id = st.selectbox("Konto › Topf", ea_opt or T_OPT, format_func=topf_label.get, key="ea_topf")
         c1, c2 = st.columns(2)
         datum = c1.date_input("Datum", value=heute.date(), format="DD.MM.YYYY")
         betrag = c2.number_input("Betrag (€)", min_value=0.0, step=0.01, format="%.2f")
-        kategorie = "Verbindlichkeiten" if ist_ausgabe else st.selectbox("Kategorie", b.EINNAHME_KATEGORIEN)
-        beschreibung = st.text_input("Beschreibung (optional)", placeholder="z. B. Gehalt Oktober, Rate Geldbuße")
+        kategorie = ("Spenden" if ist_spende else "Verbindlichkeiten" if ist_tilgung
+                     else st.selectbox("Kategorie", b.EINNAHME_KATEGORIEN))
+        beschreibung = st.text_input("Beschreibung (optional)",
+                                     placeholder="z. B. Deutsche Krebshilfe" if ist_spende
+                                     else "z. B. Gehalt Oktober, Rate Geldbuße")
         verbindlichkeit = None
-        if ist_ausgabe and len(v_opt) > 1:
+        if ist_tilgung and len(v_opt) > 1:
             verbindlichkeit = st.selectbox("Tilgt Verbindlichkeit", v_opt, format_func=v_name.get)
-        ok = st.form_submit_button(f"{'Tilgung' if ist_ausgabe else 'Einnahme'} speichern",
+        ok = st.form_submit_button(f"{richtung or 'Einnahme'} speichern",
                                    type="primary", width="stretch")
     if ok:
         if betrag <= 0:
             st.error("Bitte einen Betrag größer 0 eingeben.")
-        elif ist_ausgabe and not verbindlichkeit:
+        elif ist_tilgung and not verbindlichkeit:
             st.error("Bitte die Verbindlichkeit auswählen, die getilgt wird.")
         else:
             _speichern({
@@ -97,7 +102,7 @@ with tab_ein:
                 "typ": "ausgabe" if ist_ausgabe else "einnahme",
                 "kategorie": kategorie, "beschreibung": beschreibung.strip() or None,
                 "verbindlichkeit_id": verbindlichkeit,
-            }, f"{'Tilgung' if ist_ausgabe else 'Einnahme'} über {eur(betrag)} gespeichert.")
+            }, f"{richtung or 'Einnahme'} über {eur(betrag)} gespeichert.")
 
 # --- UMBUCHUNG ---------------------------------------------------------------------
 with tab_um:

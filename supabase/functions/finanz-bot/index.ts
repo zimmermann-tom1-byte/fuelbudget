@@ -2,10 +2,14 @@
 //
 // Schreibt "Rewe 10", "Mensa 3,90 gestern", "Shell 52 € 113450 km" oder schickt ein Foto vom Bon –
 // der Bot bucht. Fehlt Kategorie oder Topf, fragt er per Knopf nach und merkt sich die Antwort.
+// "PayPal später zahlen 100 € bezahlt" tilgt anteilig (fragt nach dem Topf), "Neue Verbindlichkeit X 50 €"
+// legt eine an, "Wie viel ist im Topf Kraftstoff?" nennt den Stand – aber nur gegen die PIN.
 //
-// Rechte: nur Ein-/Ausgaben/Tankungen eintragen, eigene Bot-Buchungen korrigieren oder
-// rueckgaengig machen. Kontostaende liest er nicht. Telegram nur fuer die gekoppelte Chat-ID,
-// das Tool nur mit gueltiger Anmeldung inkl. zweitem Faktor.
+// Rechte: Ein-/Ausgaben/Tankungen/Tilgungen eintragen, Verbindlichkeiten anlegen, eigene Bot-Buchungen
+// korrigieren oder rueckgaengig machen. Topf-Staende liest er nur, um vor einem Minus zu warnen (ohne
+// Betrag) und – nach korrekter PIN, fuer jede Abfrage neu – um sie dir zu nennen. Die KI selbst sieht
+// nie Betraege von Toepfen. Telegram nur fuer die gekoppelte Chat-ID, das Tool nur mit gueltiger
+// Anmeldung inkl. zweitem Faktor.
 //
 // Secrets (Supabase > Edge Functions > Secrets): ANTHROPIC_API_KEY, TELEGRAM_BOT_TOKEN.
 
@@ -57,17 +61,23 @@ type Kontext = {
   budgets: Set<string>;
   standardKonto: string | null;
   letzte: Record<string, unknown>[];
+  verbindlichkeiten: L.Verbindlichkeit[];
 };
 
 async function kontextLaden(uid: string): Promise<Kontext> {
-  const [t, k, r, f, e, bot] = await Promise.all([
+  const [t, k, r, f, e, bot, v, vb] = await Promise.all([
     db.from("fin_toepfe").select("id,name,sparte,konto_id,aktiv,notfall_rang").eq("user_id", uid),
     db.from("fin_konten").select("id,name,bewertung").eq("user_id", uid).eq("aktiv", true),
     db.from("fin_haendler_regeln").select("haendler,kategorie,topf_id,art").eq("user_id", uid),
     db.from("fin_fixkosten").select("topf_id").eq("user_id", uid).eq("aktiv", true),
     db.from("fin_einstellungen").select("tank_konto_id").eq("user_id", uid).maybeSingle(),
     db.from("fin_bot").select("letzte").eq("user_id", uid).maybeSingle(),
+    db.from("fin_verbindlichkeiten").select("id,name,betrag_gesamt,erledigt").eq("user_id", uid),
+    db.from("fin_buchungen").select("verbindlichkeit_id,betrag").eq("user_id", uid).not("verbindlichkeit_id", "is", null),
   ]);
+  const getilgt = new Map<string, number>();
+  (vb.data ?? []).forEach((x: { verbindlichkeit_id: string; betrag: number }) =>
+    getilgt.set(x.verbindlichkeit_id, (getilgt.get(x.verbindlichkeit_id) ?? 0) - Number(x.betrag)));
   return {
     uid,
     toepfe: (t.data ?? []) as L.Topf[],
@@ -76,8 +86,27 @@ async function kontextLaden(uid: string): Promise<Kontext> {
     budgets: new Set((f.data ?? []).map((x: { topf_id: string }) => x.topf_id).filter(Boolean)),
     standardKonto: e.data?.tank_konto_id ?? null,
     letzte: (bot.data?.letzte ?? []) as Record<string, unknown>[],
+    verbindlichkeiten: (v.data ?? []).map((x: { id: string; name: string; betrag_gesamt: number; erledigt: boolean }) =>
+      ({ ...x, betrag_gesamt: Number(x.betrag_gesamt), getilgt: L.rund2(getilgt.get(x.id) ?? 0) })),
   };
 }
+
+/** Gebuchter Stand eines Topfs (Summe aller Buchungen, serverseitig gerechnet). */
+async function topfSaldo(ctx: Kontext, topfId: string): Promise<number> {
+  const { data, error } = await db.rpc("bot_topf_saldo", { p_user: ctx.uid, p_topf: topfId });
+  if (error) throw error;
+  return Number(data ?? 0);
+}
+
+async function minusHinweis(ctx: Kontext, topf: L.Topf, abbuchung: number): Promise<string | null> {
+  try {
+    return L.minusWarnung(await topfSaldo(ctx, topf.id), abbuchung, topf.name);
+  } catch {
+    return null; // Warnung ist Komfort – Buchung nie daran scheitern lassen
+  }
+}
+
+const fondsKonten = (ctx: Kontext) => new Set(ctx.konten.filter((k) => k.bewertung === "anteile").map((k) => k.id));
 
 const kontoName = (ctx: Kontext, id: string) => ctx.konten.find((k) => k.id === id)?.name ?? "?";
 const topfLabel = (ctx: Kontext, t: L.Topf) => `${kontoName(ctx, t.konto_id)} › ${t.name}`;
@@ -98,8 +127,8 @@ const WERKZEUG_TEXT = {
       eintraege: {
         type: "array", items: {
           type: "object", properties: {
-            art: { type: "string", enum: ["ausgabe", "einnahme", "tankung"] },
-            haendler: { type: "string", description: "Geschäft bzw. Quelle (bei Einnahmen z. B. 'Oma', 'Lohn')" },
+            art: { type: "string", enum: ["ausgabe", "einnahme", "tankung", "tilgung", "schuld"] },
+            haendler: { type: "string", description: "Geschäft bzw. Quelle (bei Einnahmen z. B. 'Oma', 'Lohn'); bei tilgung/schuld der Name der Verbindlichkeit" },
             betrag: { type: "number", description: "Betrag in Euro, immer positiv" },
             datum: { type: "string", description: "YYYY-MM-DD" },
             kategorie: { type: ["string", "null"], description: "Nur wenn eindeutig oder genannt, sonst null" },
@@ -119,6 +148,7 @@ const WERKZEUG_TEXT = {
         },
       },
       rueckgaengig: { type: "boolean", description: "Nutzer will die letzte Buchung löschen" },
+      topf_abfrage: { type: ["string", "null"], description: "Name des Topfs, wenn der Nutzer nach dessen Stand fragt ('Wie viel ist im Kraftstoff-Topf?')" },
       antwort: { type: ["string", "null"], description: "Kurze Antwort, wenn die Nachricht keine Buchung ist" },
     },
     required: ["eintraege", "rueckgaengig"],
@@ -134,11 +164,15 @@ async function verstehen(text: string, ctx: Kontext) {
 Wandle die Nachricht in Buchungen um. Mehrere Ausgaben in einer Nachricht sind mehrere Einträge.
 Beträge: "3,90" = 3.90 €. Datum: "gestern", "Freitag" usw. relativ zu heute; ohne Angabe heute.
 Tanken (Tankstelle, Liter, km) ist art "tankung". Geld bekommen ist art "einnahme" (Kategorien: ${L.EINNAHME_KATEGORIEN.join(", ")}).
+Eine Verbindlichkeit (ganz oder teilweise) abbezahlen ist art "tilgung" (haendler = Name der Verbindlichkeit, z. B. "PayPal später zahlen 100 € bezahlt").
+Nur wenn ausdrücklich eine NEUE Verbindlichkeit/Schuld angelegt werden soll: art "schuld" (haendler = Name, betrag = Gesamtbetrag).
+Offene Verbindlichkeiten (nur Namen): ${ctx.verbindlichkeiten.filter((v) => L.offen(v) > 0).map((v) => v.name).join(", ") || "keine"}.
+Fragt der Nutzer nach dem Stand eines Topfs, setze topf_abfrage (keine Einträge); die PIN-Abfrage erledigt der Bot.
 ${L.KATEGORIE_REGELN}
 Gelernte Zuordnungen des Nutzers (haben Vorrang): ${regeln || "noch keine"}.
 Töpfe (Name und Sparte): ${toepfe}.
 Letzte Buchungen des Bots: ${letzte || "keine"}.
-Du siehst keine Kontostände und beantwortest keine Fragen dazu; dafür ist das Tool da.`;
+Du selbst siehst keine Kontostände und nennst nie Beträge von Töpfen.`;
   return await claude(system, [{ type: "text", text }], WERKZEUG_TEXT);
 }
 
@@ -194,6 +228,8 @@ async function buchen(ctx: Kontext, e: L.Eintrag): Promise<L.Antwort> {
     await letzteMerken(ctx, { typ: "tank", id: data.id, text });
     return { text: `✅ ${text}`, knoepfe: [[{ text: "↩️ Rückgängig", data: `x|${data.id}` }]] };
   }
+  if (e.art === "schuld") return await schuldAnlegen(ctx, e);
+  if (e.art === "tilgung") return await tilgen(ctx, e);
   const topf = ctx.toepfe.find((t) => t.id === e.topf_id)!;
   const konto = ctx.konten.find((k) => k.id === topf.konto_id);
   if (konto?.bewertung === "anteile") {
@@ -203,8 +239,10 @@ async function buchen(ctx: Kontext, e: L.Eintrag): Promise<L.Antwort> {
   const zeilen: Record<string, unknown>[] = [];
   let finanziert = false;
   const sb = sparbuch(ctx);
+  let warnung: string | null = null;
   if (e.art === "ausgabe" && L.SPARBUCH_SPARTEN.has(topf.sparte ?? "") && !ctx.budgets.has(topf.id) && sb && sb.id !== topf.id) {
     finanziert = true;
+    warnung = await minusHinweis(ctx, sb, e.betrag);
     zeilen.push(
       { datum: e.datum, konto_id: sb.konto_id, topf_id: sb.id, betrag: -e.betrag, typ: "umbuchung", gruppe,
         beschreibung: `Finanzierung ${e.kategorie}: ${e.haendler}` },
@@ -212,6 +250,7 @@ async function buchen(ctx: Kontext, e: L.Eintrag): Promise<L.Antwort> {
         beschreibung: `Finanzierung ${e.kategorie}: ${e.haendler}` },
     );
   }
+  if (e.art === "ausgabe" && !finanziert) warnung = await minusHinweis(ctx, topf, e.betrag);
   zeilen.push({
     datum: e.datum, konto_id: topf.konto_id, topf_id: topf.id, typ: e.art, kategorie: e.kategorie, gruppe,
     betrag: e.art === "ausgabe" ? -e.betrag : e.betrag, beleg_id: e.beleg_id ?? null,
@@ -244,9 +283,129 @@ async function buchen(ctx: Kontext, e: L.Eintrag): Promise<L.Antwort> {
   await letzteMerken(ctx, { typ: "buchung", gruppe, text, art: e.art, haendler: e.haendler, kategorie: e.kategorie,
     topf_id: topf.id, beleg_id: e.beleg_id ?? null, datum: e.datum });
   return {
-    text: `✅ ${text}${finanziert ? "\n💳 aus dem Sparbuch finanziert" : ""}`,
+    text: `✅ ${text}${finanziert ? "\n💳 aus dem Sparbuch finanziert" : ""}${warnung ? "\n" + warnung : ""}`,
     knoepfe: [[{ text: "↩️ Rückgängig", data: `u|${gruppe}` }]],
   };
+}
+
+// ---------------------------------------------------------------------------------- Verbindlichkeiten
+
+async function tilgen(ctx: Kontext, e: L.Eintrag): Promise<L.Antwort> {
+  const v = ctx.verbindlichkeiten.find((x) => x.id === e.verbindlichkeit_id);
+  const topf = ctx.toepfe.find((t) => t.id === e.topf_id);
+  if (!v || !topf) return { text: "⚠️ Verbindlichkeit oder Topf nicht gefunden – bitte im Tool buchen." };
+  if (fondsKonten(ctx).has(topf.konto_id)) {
+    return { text: `⚠️ ${topf.name} liegt in einem Fonds – solche Tilgungen bitte im Tool erfassen.` };
+  }
+  const rest = L.offen(v);
+  if (e.betrag > rest + 0.005) {
+    return { text: `⚠️ ${L.eur(e.betrag)} ist mehr, als bei „${v.name}“ noch offen ist (${L.eur(rest)}). Nicht gebucht.` };
+  }
+  const warnung = await minusHinweis(ctx, topf, e.betrag);
+  const gruppe = crypto.randomUUID();
+  const { error } = await db.from("fin_buchungen").insert({
+    user_id: ctx.uid, datum: e.datum, konto_id: topf.konto_id, topf_id: topf.id, betrag: -e.betrag, typ: "ausgabe",
+    kategorie: "Verbindlichkeiten", verbindlichkeit_id: v.id, gruppe,
+    beschreibung: [`Tilgung ${v.name}`, e.notiz].filter(Boolean).join(" · ") + " (Bot)",
+  });
+  if (error) throw error;
+  const neuRest = L.rund2(rest - e.betrag);
+  v.getilgt = L.rund2(v.getilgt + e.betrag);
+  const erledigt = neuRest <= 0.005;
+  if (erledigt) await db.from("fin_verbindlichkeiten").update({ erledigt: true }).eq("id", v.id).eq("user_id", ctx.uid);
+  const text = `Tilgung ${v.name} · ${L.eur(e.betrag)} aus ${topfLabel(ctx, topf)} · ${L.datumDe(e.datum)}`;
+  await letzteMerken(ctx, { typ: "buchung", gruppe, text, art: "ausgabe", haendler: v.name, kategorie: "Verbindlichkeiten",
+    topf_id: topf.id, datum: e.datum, verbindlichkeit_erledigt: erledigt ? v.id : null });
+  return {
+    text: `✅ ${text}\n${erledigt ? "🎉 Damit vollständig getilgt." : `Rest: ${L.eur(neuRest)}`}${warnung ? "\n" + warnung : ""}`,
+    knoepfe: [[{ text: "↩️ Rückgängig", data: `u|${gruppe}` }]],
+  };
+}
+
+async function schuldAnlegen(ctx: Kontext, e: L.Eintrag): Promise<L.Antwort> {
+  const name = (e.haendler || "").trim().slice(0, 120);
+  if (!name) return { text: "⚠️ Wie soll die Verbindlichkeit heißen? Beispiel: „Neue Verbindlichkeit Zahnarztrechnung 120 €“." };
+  const { data, error } = await db.from("fin_verbindlichkeiten").insert({
+    user_id: ctx.uid, name, betrag_gesamt: e.betrag, erledigt: false, notiz: e.notiz ? `${e.notiz} (Bot)` : "Bot",
+  }).select("id").single();
+  if (error) throw error;
+  ctx.verbindlichkeiten.push({ id: data.id, name, betrag_gesamt: e.betrag, getilgt: 0, erledigt: false });
+  const text = `Neue Verbindlichkeit ${name} · ${L.eur(e.betrag)}`;
+  await letzteMerken(ctx, { typ: "schuld", id: data.id, text });
+  return { text: `✅ ${text}`, knoepfe: [[{ text: "↩️ Rückgängig", data: `s|${data.id}` }]] };
+}
+
+// ---------------------------------------------------------------------------------- PIN & Topf-Abfrage
+
+async function pinHash(pin: string, saltHex: string): Promise<string> {
+  const salt = new Uint8Array(saltHex.match(/../g)!.map((h) => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(pin), "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 210000 }, key, 256);
+  return [...new Uint8Array(bits)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function pinSetzen(uid: string, pin: string): Promise<{ ok: boolean; text: string }> {
+  if (!L.istPin(pin)) return { ok: false, text: `Die PIN muss aus genau ${L.PIN_LAENGE} Ziffern bestehen.` };
+  const salt = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const { error } = await db.from("fin_bot").upsert({
+    user_id: uid, pin_salt: salt, pin_hash: await pinHash(pin.trim(), salt), pin_fehler: 0, pin_gesperrt_bis: null,
+  }, { onConflict: "user_id" });
+  if (error) return { ok: false, text: fehlertext(error) };
+  return { ok: true, text: "PIN gespeichert." };
+}
+
+async function pinStatus(uid: string) {
+  const { data } = await db.from("fin_bot").select("pin_hash,pin_gesperrt_bis").eq("user_id", uid).maybeSingle();
+  return { gesetzt: !!data?.pin_hash, gesperrt_bis: data?.pin_gesperrt_bis ?? null };
+}
+
+async function offenePinAbfrage(uid: string) {
+  const { data } = await db.from("fin_bot_offen").select("id,eintrag").eq("user_id", uid);
+  return (data ?? []).find((o: { eintrag: Record<string, unknown> }) => o.eintrag?._pin) as
+    { id: string; eintrag: { _pin: true; topf_id: string } } | undefined;
+}
+
+const uhrzeit = (iso: string) =>
+  new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", hour: "2-digit", minute: "2-digit" }).format(new Date(iso));
+
+async function topfAbfragen(ctx: Kontext, name: string): Promise<L.Antwort> {
+  const topf = L.topfNachName(ctx.toepfe, name);
+  if (!topf) return { text: `Einen Topf „${name}“ finde ich nicht.` };
+  const st = await pinStatus(ctx.uid);
+  if (!st.gesetzt) return { text: "🔐 Lege zuerst im Tool unter 💬 Chat eine PIN fest – ohne PIN nenne ich keine Stände." };
+  if (st.gesperrt_bis && new Date(st.gesperrt_bis) > new Date()) {
+    return { text: `🔒 Zu viele falsche PINs – Abfragen sind bis ${uhrzeit(st.gesperrt_bis)} Uhr gesperrt.` };
+  }
+  // pro Abfrage neu: alte offene PIN-Abfragen verwerfen
+  await db.from("fin_bot_offen").delete().eq("user_id", ctx.uid).filter("eintrag->>_pin", "eq", "true");
+  await db.from("fin_bot_offen").insert({ user_id: ctx.uid, eintrag: { _pin: true, topf_id: topf.id } });
+  return { text: `🔐 Bitte PIN eingeben für den Stand von ${topfLabel(ctx, topf)}.` };
+}
+
+async function pinPruefen(uid: string, pin: string, offen: { id: string; eintrag: { topf_id: string } }): Promise<L.Antwort> {
+  const { data: b } = await db.from("fin_bot").select("pin_hash,pin_salt,pin_fehler,pin_gesperrt_bis").eq("user_id", uid).maybeSingle();
+  if (!b?.pin_hash) return { text: "🔐 Es ist keine PIN festgelegt." };
+  if (b.pin_gesperrt_bis && new Date(b.pin_gesperrt_bis) > new Date()) {
+    await db.from("fin_bot_offen").delete().eq("id", offen.id);
+    return { text: `🔒 Gesperrt bis ${uhrzeit(b.pin_gesperrt_bis)} Uhr.` };
+  }
+  if (await pinHash(pin.trim(), b.pin_salt) !== b.pin_hash) {
+    const f = L.pinFehlversuch(Number(b.pin_fehler ?? 0), new Date());
+    await db.from("fin_bot").update({ pin_fehler: f.fehler, pin_gesperrt_bis: f.gesperrt_bis }).eq("user_id", uid);
+    if (f.gesperrt_bis) {
+      await db.from("fin_bot_offen").delete().eq("id", offen.id);
+      return { text: `❌ Falsche PIN. Abfragen sind jetzt ${L.PIN_SPERRE_MIN} Minuten gesperrt.` };
+    }
+    return { text: `❌ Falsche PIN – noch ${L.PIN_MAX_FEHLER - f.fehler} Versuch(e).` };
+  }
+  await db.from("fin_bot").update({ pin_fehler: 0, pin_gesperrt_bis: null }).eq("user_id", uid);
+  await db.from("fin_bot_offen").delete().eq("id", offen.id);
+  const ctx = await kontextLaden(uid);
+  const topf = ctx.toepfe.find((t) => t.id === offen.eintrag.topf_id);
+  if (!topf) return { text: "Den Topf gibt es nicht mehr." };
+  const saldo = await topfSaldo(ctx, topf.id);
+  const fonds = fondsKonten(ctx).has(topf.konto_id) ? " (Buchwert, ohne aktuellen Kurs)" : "";
+  return { text: `💰 ${topfLabel(ctx, topf)}: ${L.eur(saldo)}${fonds}` };
 }
 
 // ---------------------------------------------------------------------------------- Rueckfragen
@@ -263,7 +422,19 @@ async function weiter(ctx: Kontext, e: L.Eintrag, offenId?: string): Promise<L.A
   }
   let optionen: string[];
   let frage: string;
-  if (was === "kategorie") {
+  if (was === "verbindlichkeit") {
+    const treffer = L.verbindlichkeitFinden(ctx.verbindlichkeiten, e.haendler);
+    if (!treffer.length) return { text: "Es gibt keine offene Verbindlichkeit, die ich tilgen könnte." };
+    if (treffer.length === 1) return await weiter(ctx, { ...e, verbindlichkeit_id: treffer[0].id }, offenId);
+    optionen = treffer.map((v) => v.id);
+    frage = `❓ Tilgung ${L.eur(e.betrag)} – welche Verbindlichkeit?`;
+  } else if (e.art === "tilgung") {
+    const v = ctx.verbindlichkeiten.find((x) => x.id === e.verbindlichkeit_id)!;
+    const k = L.tilgungsToepfe(ctx.toepfe, fondsKonten(ctx));
+    if (!k.length) return { text: "⚠️ Kein Topf gefunden – bitte im Tool buchen." };
+    optionen = k.map((t) => t.id);
+    frage = `❓ Tilgung ${v.name} · ${L.eur(e.betrag)} – aus welchem Topf? (noch offen: ${L.eur(L.offen(v))})`;
+  } else if (was === "kategorie") {
     optionen = e.art === "einnahme" ? L.EINNAHME_KATEGORIEN
       : ["Essen", "Freizeit", "Gesundheit & Pflege", "Kleidung", "Bildung", "Geschenke", "Auto", "Abos & Verträge"];
     frage = e.artikel
@@ -285,18 +456,29 @@ async function weiter(ctx: Kontext, e: L.Eintrag, offenId?: string): Promise<L.A
     id = data.id;
   }
   const knoepfe = optionen.map((o, i) => ({
-    text: was === "topf" ? ctx.toepfe.find((t) => t.id === o)?.name ?? "?" : o,
-    data: `${was === "topf" ? "t" : "k"}|${id}|${i}`,
+    text: was === "topf" ? ctx.toepfe.find((t) => t.id === o)?.name ?? "?"
+      : was === "verbindlichkeit" ? ctx.verbindlichkeiten.find((v) => v.id === o)?.name ?? "?" : o,
+    data: `${was === "topf" ? "t" : was === "verbindlichkeit" ? "v" : "k"}|${id}|${i}`,
   }));
-  return { text: frage, knoepfe: [...L.knoepfeInZeilen(knoepfe), [{ text: "✖ Verwerfen", data: `a|${id}` }]] };
+  const proZeile = optionen.length > 8 ? 3 : 2;
+  return { text: frage, knoepfe: [...L.knoepfeInZeilen(knoepfe, proZeile), [{ text: "✖ Verwerfen", data: `a|${id}` }]] };
 }
 
 async function rueckgaengig(ctx: Kontext, aktion: Record<string, unknown> | undefined): Promise<L.Antwort> {
   if (!aktion) return { text: "Es gibt keine Bot-Buchung, die ich rückgängig machen könnte." };
   if (aktion.typ === "tank") {
     await db.from("transactions").delete().eq("id", aktion.id as string).eq("user_id", ctx.uid);
+  } else if (aktion.typ === "schuld") {
+    const { count } = await db.from("fin_buchungen").select("id", { count: "exact", head: true })
+      .eq("user_id", ctx.uid).eq("verbindlichkeit_id", aktion.id as string);
+    if (count) return { text: "⚠️ Auf diese Verbindlichkeit wurde schon getilgt – bitte im Tool löschen." };
+    await db.from("fin_verbindlichkeiten").delete().eq("id", aktion.id as string).eq("user_id", ctx.uid);
   } else {
     await db.from("fin_buchungen").delete().eq("gruppe", aktion.gruppe as string).eq("user_id", ctx.uid);
+    if (aktion.verbindlichkeit_erledigt) {
+      await db.from("fin_verbindlichkeiten").update({ erledigt: false })
+        .eq("id", aktion.verbindlichkeit_erledigt as string).eq("user_id", ctx.uid);
+    }
   }
   ctx.letzte = ctx.letzte.filter((a) => a !== aktion);
   await db.from("fin_bot").upsert({ user_id: ctx.uid, letzte: ctx.letzte }, { onConflict: "user_id" });
@@ -349,6 +531,7 @@ async function korrigieren(ctx: Kontext, k: { kategorie?: string | null; topf?: 
   }
   const a = ctx.letzte.find((x) => x.typ === "buchung");
   if (!a) return { text: "Es gibt keine Bot-Buchung, die ich korrigieren könnte." };
+  if (a.kategorie === "Verbindlichkeiten") return { text: "Tilgungen korrigierst du mit „rückgängig“ und neu buchen." };
   const alterTopf = ctx.toepfe.find((t) => t.id === a.topf_id)!;
   const kategorie = k.kategorie && L.AUSGABE_KATEGORIEN.concat(L.EINNAHME_KATEGORIEN).includes(k.kategorie)
     ? k.kategorie : (a.kategorie as string);
@@ -372,6 +555,14 @@ async function korrigieren(ctx: Kontext, k: { kategorie?: string | null; topf?: 
 // ---------------------------------------------------------------------------------- Nachrichten
 
 async function nachricht(uid: string, text: string | null, bild?: { daten: Uint8Array; mime: string }): Promise<L.Antwort[]> {
+  // PIN-Antwort auf eine offene Topf-Abfrage (geht nie an die KI)
+  const pinOffen = await offenePinAbfrage(uid);
+  if (pinOffen && !bild) {
+    if (L.istPin(text)) return [await pinPruefen(uid, text!, pinOffen)];
+    await db.from("fin_bot_offen").delete().eq("id", pinOffen.id); // andere Nachricht: Abfrage verfaellt
+  } else if (!bild && L.istPin(text)) {
+    return [{ text: "Für welchen Topf? Frag z. B. „Wie viel ist im Topf Kraftstoff?“ – dann frage ich nach der PIN." }];
+  }
   const ctx = await kontextLaden(uid);
   const antworten: L.Antwort[] = [];
   let eintraege: L.Eintrag[] = [];
@@ -419,6 +610,7 @@ async function nachricht(uid: string, text: string | null, bild?: { daten: Uint8
     if (r.rueckgaengig) antworten.push(await rueckgaengig(ctx, ctx.letzte[0]));
     if (r.korrektur && (r.korrektur.kategorie || r.korrektur.topf)) antworten.push(await korrigieren(ctx, r.korrektur));
     eintraege = r.eintraege ?? [];
+    if (r.topf_abfrage) antworten.push(await topfAbfragen(ctx, String(r.topf_abfrage)));
     if (!eintraege.length && !antworten.length) {
       antworten.push({ text: r.antwort || "Das habe ich nicht als Buchung verstanden. Beispiel: „Rewe 12,40“ oder „Mensa 3,90 gestern“." });
     }
@@ -437,7 +629,7 @@ async function knopf(uid: string, data: string): Promise<L.Antwort[]> {
   const [art, id, idx] = data.split("|");
   const ctx = await kontextLaden(uid);
   if (art === "u") return [await rueckgaengig(ctx, ctx.letzte.find((a) => a.gruppe === id) ?? undefined)];
-  if (art === "x") return [await rueckgaengig(ctx, ctx.letzte.find((a) => a.id === id) ?? undefined)];
+  if (art === "x" || art === "s") return [await rueckgaengig(ctx, ctx.letzte.find((a) => a.id === id) ?? undefined)];
   const { data: offen } = await db.from("fin_bot_offen").select("id,eintrag").eq("id", id).eq("user_id", uid).maybeSingle();
   if (!offen) return [{ text: "Diese Rückfrage ist schon erledigt." }];
   if (art === "a") {
@@ -452,6 +644,7 @@ async function knopf(uid: string, data: string): Promise<L.Antwort[]> {
     neu = L.aufloesen({ ...neu, kategorie: wahl }, ctx.toepfe, ctx.regeln);
   }
   if (art === "t") neu.topf_id = wahl;
+  if (art === "v") neu.verbindlichkeit_id = wahl;
   return [await weiter(ctx, neu, id)];
 }
 
@@ -513,6 +706,10 @@ async function telegramUpdate(u: Record<string, any>) {
     } else if (u.message?.document && /^(image\/|application\/pdf)/.test(u.message.document.mime_type ?? "")) {
       antworten = await nachricht(bot.user_id, text || null,
         { daten: await telegramDatei(u.message.document.file_id), mime: u.message.document.mime_type });
+    } else if (text && L.istPin(text)) {
+      // PIN nicht im Chatverlauf stehen lassen
+      await tg("deleteMessage", { chat_id: chatId, message_id: u.message.message_id });
+      antworten = await nachricht(bot.user_id, text);
     } else if (text) {
       await tg("sendChatAction", { chat_id: chatId, action: "typing" });
       antworten = await nachricht(bot.user_id, text);
@@ -546,6 +743,8 @@ async function appAnfrage(req: Request): Promise<Response> {
   const body = await req.json().catch(() => ({}));
   try {
     if (body.knopf) return json({ antworten: await knopf(user.id, String(body.knopf)) });
+    if (body.pin_setzen !== undefined) return json(await pinSetzen(user.id, String(body.pin_setzen)));
+    if (body.pin_status) return json(await pinStatus(user.id));
     const bild = body.bild_b64
       ? { daten: Uint8Array.from(atob(body.bild_b64), (ch) => ch.charCodeAt(0)), mime: body.mime || "image/jpeg" }
       : undefined;

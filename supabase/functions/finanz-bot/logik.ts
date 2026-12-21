@@ -2,13 +2,13 @@
 
 export const AUSGABE_KATEGORIEN = [
   "Essen", "Freizeit", "Auto", "Wohnen", "Abos & Verträge", "Mitgliedschaften", "Versicherungen",
-  "Gesundheit & Pflege", "Kleidung", "Bildung", "Geschenke", "Verbindlichkeiten", "Investment",
+  "Gesundheit & Pflege", "Kleidung", "Bildung", "Geschenke", "Verbindlichkeiten", "Investment", "Spenden",
 ];
 export const EINNAHME_KATEGORIEN = ["Gehalt", "Geschenk", "Zinsen & Dividenden", "Erstattung", "Verkauf", "Sonstiges"];
 
 // Kategorie -> Sparte (wie finanzen/sparten.py)
 export const KATEGORIE_SPARTE: Record<string, string> = {
-  "Verbindlichkeiten": "holding", "Auto": "fuel", "Essen": "daily", "Freizeit": "daily",
+  "Verbindlichkeiten": "holding", "Spenden": "holding", "Auto": "fuel", "Essen": "daily", "Freizeit": "daily",
   "Wohnen": "fixkosten", "Abos & Verträge": "fixkosten", "Mitgliedschaften": "fixkosten",
   "Versicherungen": "fixkosten", "Gesundheit & Pflege": "fixkosten", "Investment": "vermoegen",
   "Kleidung": "kleidung", "Bildung": "bildung", "Geschenke": "geschenke",
@@ -23,12 +23,13 @@ export const KATEGORIE_REGELN = `Kategorien für Ausgaben:
 - Kleidung, Bildung (Bücher, Schreibwaren, Zeitung), Geschenke
 - Auto: Werkstatt, Teile, Öl, Autopflege (Tanken ist art "tankung")
 - Abos & Verträge, Mitgliedschaften, Versicherungen, Wohnen: nur wenn eindeutig
+- Spenden: Spende an eine Organisation (z. B. Krebshilfe)
 Wenn du unsicher bist und keine gelernte Regel passt: kategorie = null (der Bot fragt dann nach).`;
 
 export type Topf = { id: string; name: string; sparte: string | null; konto_id: string; aktiv: boolean; notfall_rang: number | null };
 export type Regel = { haendler: string; kategorie: string; topf_id: string | null; art: string };
 export type Eintrag = {
-  art: "ausgabe" | "einnahme" | "tankung";
+  art: "ausgabe" | "einnahme" | "tankung" | "tilgung" | "schuld";
   haendler: string;
   betrag: number;
   datum: string;
@@ -40,7 +41,9 @@ export type Eintrag = {
   notiz?: string | null;
   beleg_id?: string | null;
   artikel?: string | null;       // einzelner Artikel eines Belegs (Rueckfrage/Lernen je Artikel)
+  verbindlichkeit_id?: string | null; // Tilgung: aufgeloeste Verbindlichkeit
 };
+export type Verbindlichkeit = { id: string; name: string; betrag_gesamt: number; getilgt: number; erledigt: boolean };
 export type Knopf = { text: string; data: string };
 export type Antwort = { text: string; knoepfe?: Knopf[][] };
 
@@ -78,8 +81,9 @@ export function kandidaten(toepfe: Topf[], art: string, kategorie: string | null
 }
 
 /** Was fehlt noch, bevor gebucht werden kann? */
-export function fehlt(e: Eintrag): "kategorie" | "topf" | null {
-  if (e.art === "tankung") return null;
+export function fehlt(e: Eintrag): "kategorie" | "topf" | "verbindlichkeit" | null {
+  if (e.art === "tankung" || e.art === "schuld") return null;
+  if (e.art === "tilgung") return !e.verbindlichkeit_id ? "verbindlichkeit" : !e.topf_id ? "topf" : null;
   if (!e.kategorie) return "kategorie";
   if (!e.topf_id) return "topf";
   return null;
@@ -87,7 +91,12 @@ export function fehlt(e: Eintrag): "kategorie" | "topf" | null {
 
 /** Kategorie und Topf aus Nachricht oder gelernten Regeln ergaenzen. */
 export function aufloesen(e: Eintrag, toepfe: Topf[], regeln: Regel[]): Eintrag {
-  if (e.art === "tankung") return e;
+  if (e.art === "tankung" || e.art === "schuld") return e;
+  if (e.art === "tilgung") {
+    // Topf nur, wenn ausdruecklich genannt – sonst fragt der Bot jedes Mal nach
+    const t = e.topf_id ?? (e.topf ? topfNachName(toepfe, e.topf)?.id ?? null : null);
+    return { ...e, kategorie: "Verbindlichkeiten", topf_id: t };
+  }
   // Einzelner Bon-Artikel: nur Artikel-Regeln zaehlen, nie die Regel des Geschaefts
   const r = e.artikel ? regelFuer(regeln, e.artikel, "artikel") : regelFuer(regeln, e.haendler, e.art);
   const kat = e.kategorie && (e.art === "einnahme" ? EINNAHME_KATEGORIEN : AUSGABE_KATEGORIEN).includes(e.kategorie)
@@ -184,3 +193,55 @@ export function knoepfeInZeilen(knoepfe: Knopf[], proZeile = 2): Knopf[][] {
   for (let i = 0; i < knoepfe.length; i += proZeile) zeilen.push(knoepfe.slice(i, i + proZeile));
   return zeilen;
 }
+
+// ---------------------------------------------------------------------------------- Verbindlichkeiten
+
+export const rund2 = (x: number) => Math.round(x * 100) / 100;
+
+export function offen(v: Verbindlichkeit): number {
+  return v.erledigt ? 0 : Math.max(rund2(Number(v.betrag_gesamt) - Number(v.getilgt)), 0);
+}
+
+/** Passende offene Verbindlichkeiten zum genannten Namen ("PayPal" -> "PayPal Später Zahlen"). */
+export function verbindlichkeitFinden(liste: Verbindlichkeit[], name: string | null | undefined): Verbindlichkeit[] {
+  const aktiv = liste.filter((v) => offen(v) > 0.005);
+  if (!name) return aktiv;
+  const n = schluessel(name);
+  const genau = aktiv.filter((v) => schluessel(v.name) === n);
+  if (genau.length) return genau;
+  const teil = aktiv.filter((v) => schluessel(v.name).includes(n) || n.includes(schluessel(v.name)));
+  if (teil.length) return teil;
+  const worte = n.split(/[^a-zäöüß0-9]+/).filter((w) => w.length >= 3);
+  const wort = aktiv.filter((v) => worte.some((w) => schluessel(v.name).includes(w)));
+  return wort.length ? wort : aktiv;
+}
+
+/** Toepfe fuer eine Tilgung: jeder aktive Topf, Holding zuerst (Notfall-Rang), dann der Rest. */
+export function tilgungsToepfe(toepfe: Topf[], ausgeschlosseneKonten: Set<string> = new Set()): Topf[] {
+  const aktiv = toepfe.filter((t) => t.aktiv && t.konto_id && !ausgeschlosseneKonten.has(t.konto_id));
+  const holding = aktiv.filter((t) => t.sparte === "holding").sort((a, b) => (a.notfall_rang ?? 99) - (b.notfall_rang ?? 99));
+  return [...holding, ...aktiv.filter((t) => t.sparte !== "holding")];
+}
+
+// ---------------------------------------------------------------------------------- PIN
+
+export const PIN_LAENGE = 4;
+export const PIN_MAX_FEHLER = 3;
+export const PIN_SPERRE_MIN = 15;
+
+export function istPin(text: string | null | undefined): boolean {
+  return new RegExp(`^\\s*\\d{${PIN_LAENGE}}\\s*$`).test(text ?? "");
+}
+
+/** Nach einem Fehlversuch: neuer Zaehler und ggf. Sperre bis. */
+export function pinFehlversuch(fehler: number, jetzt: Date): { fehler: number; gesperrt_bis: string | null } {
+  const n = fehler + 1;
+  if (n >= PIN_MAX_FEHLER) return { fehler: 0, gesperrt_bis: new Date(jetzt.getTime() + PIN_SPERRE_MIN * 60000).toISOString() };
+  return { fehler: n, gesperrt_bis: null };
+}
+
+/** Rutscht der Topf durch die Abbuchung ins Minus? (Betrag wird bewusst nicht genannt.) */
+export function minusWarnung(saldo: number, abbuchung: number, topfName: string): string | null {
+  return rund2(saldo - abbuchung) < -0.005 ? `⚠️ Topf ${topfName} rutscht damit ins Minus.` : null;
+}
+

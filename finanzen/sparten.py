@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 
 SPARTEN = {
-    "holding": {"name": "DailyFinance", "icon": "🏛️", "kategorien": ["Verbindlichkeiten"],
+    "holding": {"name": "DailyFinance", "icon": "🏛️", "kategorien": ["Verbindlichkeiten", "Spenden"],
                 "text": "Liquidität: Lohneingang, Sparbuch, Rücklagen. Verteilt Kapital an die Sparten."},
     "fuel": {"name": "FuelBudget", "icon": "⛽", "kategorien": ["Auto"],
              "text": "Kraftstoff und Verschleiß rund ums Auto."},
@@ -134,3 +134,19 @@ def vermoegen_nach_klasse(topf_salden: pd.DataFrame, toepfe: pd.DataFrame) -> pd
     ordnung = {k: i for i, k in enumerate(VERMOEGEN_KLASSEN)}
     t["_o"] = t["klasse"].map(ordnung)
     return t.sort_values(["_o", "teil", "wert"], ascending=[True, False, False]).drop(columns="_o")
+
+
+SPENDEN_QUOTE = 0.01  # zum Jahresende 1 % des Nettovermoegens spenden
+
+
+def spenden_stand(netto: float, buchungen: pd.DataFrame, jahr: int, quote: float = SPENDEN_QUOTE) -> dict:
+    """Spendenziel (Quote vom Nettovermoegen), schon gespendet im Jahr und Rest."""
+    ziel = round(max(float(netto), 0.0) * quote, 2)
+    if buchungen is None or buchungen.empty:
+        gespendet = 0.0
+    else:
+        b = buchungen[(buchungen["typ"] == "ausgabe") & (buchungen["kategorie"] == "Spenden")]
+        b = b[pd.to_datetime(b["datum"]).dt.year == jahr]
+        gespendet = round(float(-b["betrag"].astype(float).sum()), 2)
+    return {"ziel": ziel, "gespendet": gespendet, "rest": round(max(ziel - gespendet, 0.0), 2)}
+

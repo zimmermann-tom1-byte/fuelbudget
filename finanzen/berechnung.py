@@ -104,7 +104,7 @@ RISIKO_STUFEN = {
 # "Sonstiges" gibt es bewusst nicht: Jeder Euro soll einer Sparte zugeordnet sein.
 AUSGABE_KATEGORIEN = [
     "Essen", "Freizeit", "Auto", "Wohnen", "Abos & Verträge", "Mitgliedschaften", "Versicherungen",
-    "Gesundheit & Pflege", "Kleidung", "Bildung", "Geschenke", "Verbindlichkeiten", "Investment",
+    "Gesundheit & Pflege", "Kleidung", "Bildung", "Geschenke", "Verbindlichkeiten", "Investment", "Spenden",
 ]
 EINNAHME_KATEGORIEN = ["Gehalt", "Geschenk", "Zinsen & Dividenden", "Erstattung", "Verkauf", "Sonstiges"]
 

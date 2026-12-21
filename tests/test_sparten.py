@@ -130,3 +130,15 @@ def test_csv_abgleich_fasst_mehrere_kartenzahlungen_zusammen():
                        "beschreibung": ["Mensa", "Rewe"], "beleg_id": [None, None]})
     k, uebrig = csv_abgleich.abgleichen(karte, bu, "k")
     assert list(k["buchung"]) == ["x", "x", "y"] and uebrig.empty
+
+
+def test_spenden_stand_ein_prozent_vom_netto():
+    b = pd.DataFrame([
+        {"typ": "ausgabe", "kategorie": "Spenden", "betrag": -100.0, "datum": "2026-12-15"},
+        {"typ": "ausgabe", "kategorie": "Spenden", "betrag": -50.0, "datum": "2025-12-20"},
+        {"typ": "ausgabe", "kategorie": "Essen", "betrag": -10.0, "datum": "2026-12-15"},
+    ])
+    s = sparten.spenden_stand(8274.42, b, 2026)
+    assert s == {"ziel": 82.74, "gespendet": 100.0, "rest": 0.0}
+    assert sparten.spenden_stand(-50, b.iloc[:0], 2026) == {"ziel": 0.0, "gespendet": 0.0, "rest": 0.0}
+    assert sparten.KATEGORIE_SPARTE["Spenden"] == "holding"

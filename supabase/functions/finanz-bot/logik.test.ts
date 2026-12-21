@@ -88,3 +88,39 @@ test("Bon-Artikel nutzt nie die Regel des Geschaefts", () => {
   const e2 = L.aufloesen({ art: "ausgabe", haendler: "E-Center", betrag: 0.99, datum: "2026-12-19", artikel: "Dornfelder" }, toepfe, gelernt);
   assert.equal(e2.kategorie, "Freizeit"); assert.equal(e2.topf_id, "frei");
 });
+
+test("Verbindlichkeit finden: Teilname, Wortteil, erledigte ausgeblendet", () => {
+  const v = [
+    { id: "g", name: "Geldbuße", betrag_gesamt: 1200, getilgt: 400, erledigt: false },
+    { id: "p", name: "PayPal Später Zahlen", betrag_gesamt: 162.65, getilgt: 0, erledigt: false },
+    { id: "f", name: "Fixkosten monatlich", betrag_gesamt: 583, getilgt: 0, erledigt: true },
+  ];
+  assert.deepEqual(L.verbindlichkeitFinden(v, "PayPal später zahlen").map((x) => x.id), ["p"]);
+  assert.deepEqual(L.verbindlichkeitFinden(v, "paypal").map((x) => x.id), ["p"]);
+  assert.deepEqual(L.verbindlichkeitFinden(v, "Rate Geldbuße").map((x) => x.id), ["g"]);
+  assert.deepEqual(L.verbindlichkeitFinden(v, "Kredit").map((x) => x.id), ["g", "p"]);
+  assert.equal(L.offen(v[1]), 162.65);
+});
+
+test("Tilgung: fragt erst Verbindlichkeit, dann Topf; Topf nie aus Regeln", () => {
+  const regeln = [{ haendler: "PayPal", kategorie: "Essen", topf_id: "essen", art: "ausgabe" }];
+  const e = L.aufloesen({ art: "tilgung", haendler: "PayPal", betrag: 100, datum: "2026-12-21" }, toepfe, regeln);
+  assert.equal(e.kategorie, "Verbindlichkeiten"); assert.equal(e.topf_id, null);
+  assert.equal(L.fehlt(e), "verbindlichkeit");
+  assert.equal(L.fehlt({ ...e, verbindlichkeit_id: "p" }), "topf");
+  assert.equal(L.fehlt({ ...e, verbindlichkeit_id: "p", topf_id: "essen" }), null);
+  const mitTopf = L.aufloesen({ art: "tilgung", haendler: "PayPal", betrag: 100, datum: "2026-12-21", topf: "Sparbuch" }, toepfe, []);
+  assert.equal(mitTopf.topf_id, "spar");
+});
+
+test("PIN: Format, Sperre nach drei Fehlversuchen, Minus-Warnung ohne Betrag", () => {
+  assert.ok(L.istPin("1234")); assert.ok(L.istPin(" 0007 "));
+  assert.ok(!L.istPin("12345")); assert.ok(!L.istPin("Rewe 1234")); assert.ok(!L.istPin("12,40"));
+  const jetzt = new Date("2026-12-21T12:00:00Z");
+  assert.deepEqual(L.pinFehlversuch(0, jetzt), { fehler: 1, gesperrt_bis: null });
+  const s = L.pinFehlversuch(2, jetzt);
+  assert.equal(s.fehler, 0); assert.equal(s.gesperrt_bis, "2026-12-21T12:15:00.000Z");
+  assert.equal(L.minusWarnung(16.97, 75.37, "Kraftstoff"), "⚠️ Topf Kraftstoff rutscht damit ins Minus.");
+  assert.equal(L.minusWarnung(80, 75.37, "Kraftstoff"), null);
+  assert.ok(!/\d/.test(L.minusWarnung(1, 2, "X")!));
+});

@@ -788,6 +788,10 @@ def _bot_mock(monkeypatch, antworten):
     return aufrufe
 
 
+def _ohne_pin_status(aufrufe):
+    return [a for a in aufrufe if "pin_status" not in a[1]["json"]]
+
+
 def test_chat_schickt_text_mit_nutzer_token(umgebung, monkeypatch):
     beispieldaten(umgebung.db)
     st = umgebung.st
@@ -795,7 +799,7 @@ def test_chat_schickt_text_mit_nutzer_token(umgebung, monkeypatch):
     aufrufe = _bot_mock(monkeypatch, [{"text": "✅ Rewe · 12,40 € → Essen", "knoepfe": [[{"text": "↩️", "data": "u|g1"}]]}])
     st.WERTE["chat_eingabe"] = "Rewe 12,40"
     assert ausfuehren("chat.py") == "Rerun"
-    url, k = aufrufe[0]
+    url, k = _ohne_pin_status(aufrufe)[0]
     assert url == "https://x.supabase.co/functions/v1/finanz-bot"
     assert k["json"] == {"text": "Rewe 12,40"} and k["headers"]["Authorization"] == "Bearer nutzer-token"
     verlauf = st.session_state["chat_verlauf"]
@@ -811,7 +815,7 @@ def test_chat_knopf_wird_weitergereicht(umgebung, monkeypatch):
                                          "knoepfe": [[{"text": "Essen", "data": "t|abc|0"}]]}]
     st.KNOEPFE.add("chat_k_0_0_t|abc|0")
     assert ausfuehren("chat.py") == "Rerun"
-    assert aufrufe[0][1]["json"] == {"knopf": "t|abc|0"}
+    assert _ohne_pin_status(aufrufe)[0][1]["json"] == {"knopf": "t|abc|0"}
     assert st.session_state["chat_verlauf"][0]["erledigt"] is True
 
 
@@ -824,3 +828,27 @@ def test_kopplungscode_wird_gespeichert(umgebung, monkeypatch):
     assert ausfuehren("chat.py") == "fertig"
     code = umgebung.db["fin_bot_kopplung"][-1]["code"]
     assert len(code) == 8 and st.session_state["bot_code"] == code
+
+
+def test_chat_pin_wird_maskiert_und_gesetzt(umgebung, monkeypatch):
+    beispieldaten(umgebung.db)
+    st = umgebung.st
+    st.SECRETS.update({"SUPABASE_URL": "https://x.supabase.co", "SUPABASE_KEY": "anon"})
+    aufrufe = _bot_mock(monkeypatch, [{"text": "💰 T212 › Kraftstoff: 16,97 €"}])
+    st.WERTE["chat_eingabe"] = "4711"
+    assert ausfuehren("chat.py") == "Rerun"
+    assert _ohne_pin_status(aufrufe)[0][1]["json"] == {"text": "4711"}
+    assert st.session_state["chat_verlauf"][0]["text"] == "••••"
+
+
+def test_spende_wird_in_der_holding_gebucht(umgebung):
+    beispieldaten(umgebung.db)
+    st = umgebung.st
+    st.SUBMIT.add("einnahme_ausgabe_form")
+    st.WERTE.update({"buchung_richtung": "Spende", "ea_topf": "t_lohn", "Betrag (€)": 100.0,
+                     "Beschreibung (optional)": "Deutsche Krebshilfe"})
+    assert ausfuehren("buchungen.py") == "Rerun"
+    z = _letzter_insert(umgebung.db, "fin_buchungen")[0]
+    assert (z["betrag"], z["kategorie"], z["typ"], z["topf_id"]) == (-100, "Spenden", "ausgabe", "t_lohn")
+    assert ausfuehren("vermoegen.py") == "fertig"
+    assert _text_im_log(st, "Spenden")
