@@ -66,6 +66,19 @@ c4.metric("Ausgezahltes Einkommen / Monat", eur(u.ausgezahlt_tag_prognose * 365 
           help="Nur Erträge, die tatsächlich ausgezahlt werden (Tagesgeld, Monefit, Dividenden), nach heutigem "
                "Bestand. Buchgewinne der Geldmarktfonds sind nicht enthalten.")
 
+# --- SPENDEN ---------------------------------------------------------------------
+st.markdown("### Spenden 💚")
+sp = sparten.spenden_stand(u.netto, d["buchungen"], heute.year)
+s1, s2, s3 = st.columns(3)
+s1.metric(f"Ziel {heute.year} ({sparten.SPENDEN_QUOTE:.0%} vom Nettovermögen)", eur(sp["ziel"]),
+          delta=f"Nettovermögen {eur(u.netto)}", delta_color="off",
+          help="Zum Jahresende 1 % des Nettovermögens spenden. Nettovermögen = alles, was dir gehört "
+               "(auch Bargeld, Silber, Fixkosten-Töpfe), minus offene Verbindlichkeiten.")
+s2.metric(f"Gespendet {heute.year}", eur(sp["gespendet"]))
+s3.metric("Noch offen", eur(sp["rest"]),
+          delta="Ziel erreicht ✅" if sp["rest"] <= 0.005 and sp["ziel"] > 0 else None, delta_color="off")
+st.caption("Spenden buchst du unter **Buchungen & Abgleich › Spende** (oder per Bot: „Spende Krebshilfe 100 €“).")
+
 # --- SPARTEN AUF EINEN BLICK ------------------------------------------------------
 st.markdown("### Sparten")
 ts_all = u.toepfe.copy()
@@ -146,19 +159,6 @@ if not v.empty:
         anteil = min(row["getilgt"] / row["betrag_gesamt"], 1.0) if row["betrag_gesamt"] else 0.0
         st.progress(anteil, text=f"**{row['name']}** — noch {eur(row['offen'])} offen, "
                                  f"{eur(row['getilgt'])} von {eur(row['betrag_gesamt'])} getilgt")
-
-# --- SPENDEN ---------------------------------------------------------------------
-st.markdown("### Spenden 💚")
-sp = sparten.spenden_stand(u.netto, d["buchungen"], heute.year)
-s1, s2, s3 = st.columns(3)
-s1.metric(f"Ziel {heute.year} ({sparten.SPENDEN_QUOTE:.0%} vom Nettovermögen)", eur(sp["ziel"]),
-          delta=f"Nettovermögen {eur(u.netto)}", delta_color="off",
-          help="Zum Jahresende 1 % des Nettovermögens spenden. Nettovermögen = alles, was dir gehört "
-               "(auch Bargeld, Silber, Fixkosten-Töpfe), minus offene Verbindlichkeiten.")
-s2.metric(f"Gespendet {heute.year}", eur(sp["gespendet"]))
-s3.metric("Noch offen", eur(sp["rest"]),
-          delta="Ziel erreicht ✅" if sp["rest"] <= 0.005 and sp["ziel"] > 0 else None, delta_color="off")
-st.caption("Spenden buchst du unter **Buchungen & Abgleich › Spende** (oder per Bot: „Spende Krebshilfe 100 €“).")
 
 # --- ERTRAEGE -------------------------------------------------------------------
 st.markdown("### Was dein Geld erwirtschaftet")
