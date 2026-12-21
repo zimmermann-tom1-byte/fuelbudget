@@ -10,8 +10,9 @@ verlauf = s.setdefault("chat_verlauf", [])
 
 st.title("Chat 💬")
 st.caption("Schreib einfach, was du ausgegeben hast – z. B. „Rewe 12,40“, „Mensa 3,90 gestern, McDonald's 8“, "
-           "„Shell 52 € 113450 km“ oder „Oma 150 € bekommen“. Fehlt etwas, fragt der Bot nach und merkt sich "
-           "deine Antwort. Kontostände sieht er nicht.")
+           "„Shell 52 € 113450 km“, „Oma 150 € bekommen“ oder „PayPal später zahlen 100 € bezahlt“. Fehlt etwas, "
+           "fragt der Bot nach und merkt sich deine Antwort. Den Stand eines Topfs nennt er nur gegen deine PIN "
+           "(„Wie viel ist im Topf Kraftstoff?“).")
 
 # --- Telegram koppeln ------------------------------------------------------------------------
 info = bot_chat.info()
@@ -35,6 +36,32 @@ with st.expander("📱 Telegram " + ("– gekoppelt ✅" if gekoppelt else "einr
                     "Der Code gilt 15 Minuten und nur einmal.")
     if gekoppelt:
         st.caption("Neu koppeln (z. B. neues Handy): einfach einen neuen Code erzeugen.")
+
+
+# --- PIN für Topf-Abfragen --------------------------------------------------------------------
+pin_st = s.get("_bot_pin_status")
+if pin_st is None:
+    pin_st = s["_bot_pin_status"] = bot_chat.pin_status()
+with st.expander("🔐 PIN für Topf-Abfragen " + ("– festgelegt ✅" if pin_st.get("gesetzt") else "festlegen"),
+                 expanded=False):
+    st.caption(f"Der Bot nennt Topf-Stände nur gegen diese {bot_chat.PIN_LAENGE}-stellige PIN – bei jeder Abfrage neu. "
+               "Nach 3 Fehlversuchen sind Abfragen 15 Minuten gesperrt. Gespeichert wird nur ein Hash; in Telegram "
+               "löscht der Bot deine PIN-Nachricht sofort. Warnungen vor einem Minus im Topf kommen ohne Betrag und "
+               "ohne PIN.")
+    with st.form("pin_form", clear_on_submit=True):
+        c1, c2 = st.columns(2)
+        p1 = c1.text_input("Neue PIN", type="password", max_chars=bot_chat.PIN_LAENGE)
+        p2 = c2.text_input("Wiederholen", type="password", max_chars=bot_chat.PIN_LAENGE)
+        pin_ok = st.form_submit_button("PIN speichern", width="stretch")
+    if pin_ok:
+        if not bot_chat.ist_pin(p1):
+            st.error(f"Die PIN muss aus genau {bot_chat.PIN_LAENGE} Ziffern bestehen.")
+        elif p1 != p2:
+            st.error("Die beiden Eingaben stimmen nicht überein.")
+        else:
+            r = bot_chat.pin_setzen(p1.strip())
+            (st.success if r.get("ok") else st.error)(r.get("text") or "Fehler")
+            s.pop("_bot_pin_status", None)
 
 
 # --- Verlauf -----------------------------------------------------------------------------------
@@ -71,7 +98,7 @@ if eingabe:
         with st.spinner("Beleg wird gelesen …"):
             antworten_anhaengen(bot_chat.aufrufen(text=text, bild=d.getvalue(), mime=d.type))
     elif text:
-        verlauf.append({"rolle": "user", "text": text})
+        verlauf.append({"rolle": "user", "text": "••••" if bot_chat.ist_pin(text) else text})
         with st.spinner("…"):
             antworten_anhaengen(bot_chat.aufrufen(text=text))
     st.rerun()

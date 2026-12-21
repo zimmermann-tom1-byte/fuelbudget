@@ -16,10 +16,43 @@ from finanzen import daten
 
 FUNKTION = "finanz-bot"
 CODE_ZEICHEN = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # ohne 0/O, 1/I
+PIN_LAENGE = 4
 
 
 def _url() -> str:
     return f"{st.secrets['SUPABASE_URL'].rstrip('/')}/functions/v1/{FUNKTION}"
+
+
+def _post(body: dict) -> tuple[int, dict]:
+    import requests
+    session = anmeldung.client().auth.get_session()
+    if session is None:
+        return 401, {"fehler": "Nicht angemeldet."}
+    r = requests.post(_url(), json=body, timeout=90, headers={
+        "Authorization": f"Bearer {session.access_token}", "apikey": st.secrets["SUPABASE_KEY"]})
+    return r.status_code, r.json()
+
+
+def ist_pin(text: str | None) -> bool:
+    """4-stellige PIN (wird im Verlauf maskiert und nie an die KI geschickt)."""
+    return bool(text) and text.strip().isdigit() and len(text.strip()) == PIN_LAENGE
+
+
+def pin_setzen(pin: str) -> dict:
+    """PIN fuer Topf-Abfragen festlegen; gespeichert wird nur ein Hash (in der Edge Function)."""
+    try:
+        code, d = _post({"pin_setzen": pin})
+    except Exception as exc:
+        return {"ok": False, "text": f"Bot nicht erreichbar: {exc}"}
+    return d if code == 200 else {"ok": False, "text": d.get("fehler") or str(code)}
+
+
+def pin_status() -> dict:
+    try:
+        code, d = _post({"pin_status": True})
+    except Exception:
+        return {}
+    return d if code == 200 else {}
 
 
 def aufrufen(text: str | None = None, bild: bytes | None = None, mime: str | None = None,
