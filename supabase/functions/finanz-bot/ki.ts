@@ -21,3 +21,21 @@ export async function claude(system: string, inhalt: unknown[], werkzeug: Record
   if (!block) throw new Error("Die KI hat nichts zurückgegeben.");
   return block.input;
 }
+
+export const MODELL_ASSISTENT = "claude-sonnet-5-5";
+
+/** Freier Aufruf mit Werkzeugen (fuer den Assistenten): liefert die komplette Antwort. */
+export async function claudeDialog(system: string, messages: unknown[], tools: unknown[]) {
+  if (!ANTHROPIC_KEY) throw new Error("ANTHROPIC_API_KEY fehlt in den Supabase-Secrets.");
+  const r = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+    body: JSON.stringify({ model: MODELL_ASSISTENT, max_tokens: 2500, system, tools, messages }),
+  });
+  const data = await r.json();
+  if (!r.ok) {
+    const m: string = data?.error?.message ?? r.statusText;
+    throw new Error(m.toLowerCase().includes("credit") ? "Kein Guthaben mehr bei Anthropic – bitte aufladen." : m);
+  }
+  return data as { content: { type: string; text?: string; id?: string; name?: string; input?: any }[]; stop_reason: string };
+}

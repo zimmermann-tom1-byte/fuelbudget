@@ -66,6 +66,60 @@ c4.metric("Ausgezahltes Einkommen / Monat", eur(u.ausgezahlt_tag_prognose * 365 
           help="Nur Erträge, die tatsächlich ausgezahlt werden (Tagesgeld, Monefit, Dividenden), nach heutigem "
                "Bestand. Buchgewinne der Geldmarktfonds sind nicht enthalten.")
 
+# --- KONTEN: aktuelle Staende, aufklappbar zu den Toepfen, mit Umbuchen ----------------
+st.markdown("### Konten")
+st.caption("Aktuelle Stände. Tippe auf ein Konto, um zu sehen, welche Töpfe darauf liegen, und um umzubuchen – "
+           "auch auf andere Konten.")
+_t = u.toepfe
+_uk = u.konten.set_index("konto_id")
+_konto_name = dict(zip(konten["id"], konten["name"]))
+_aktive_k = konten[konten["aktiv"]]
+_ak = toepfe[toepfe["aktiv"] & toepfe["konto_id"].isin(_aktive_k["id"])].copy()
+_ak["_o"] = _ak["konto_id"].map({kid: i for i, kid in enumerate(_aktive_k["id"])})
+_ak = _ak.sort_values(["_o", "sortierung", "name"])
+_T_OPT = list(_ak["id"])
+_topf_konto = dict(zip(toepfe["id"], toepfe["konto_id"]))
+_topf_label = {tid: f"{_konto_name.get(_topf_konto.get(tid), '?')} › {n}" for tid, n in zip(toepfe["id"], toepfe["name"])}
+for _, _k in _aktive_k.iterrows():
+    kid = _k["id"]
+    wert = float(_uk.at[kid, "wert"]) if kid in _uk.index else 0.0
+    zeilen_k = _t[(_t["konto_id"] == kid) & (_t["topf_aktiv"] | (_t["wert"].abs() > 0.005))]
+    zeilen_k = zeilen_k[zeilen_k["topf_id"].notna() | (zeilen_k["wert"].abs() > 0.005)]
+    minus = bool((zeilen_k["wert"] < -0.005).any())
+    with st.expander(f"{_k['name']} · {eur(wert)}" + ("  ⚠️" if minus else "")):
+        if zeilen_k.empty:
+            st.caption("Keine Töpfe.")
+        else:
+            st.markdown("| Topf | Stand |\n|:--|--:|\n" + "\n".join(
+                f"| {r['topf_name']} | {'🔴 ' if r['wert'] < -0.005 else ''}{eur(r['wert'])} |"
+                for _, r in zeilen_k.sort_values("wert", ascending=False).iterrows()))
+        if _k.get("bewertung") == "anteile":
+            st.caption("Fonds: Wert zum letzten eingetragenen Kurs.")
+        eigene = [tid for tid in _T_OPT if _topf_konto.get(tid) == kid]
+        if not eigene:
+            continue
+        with st.form(f"konto_umbuchen_{kid}", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            von = c1.selectbox("Von", _T_OPT, index=_T_OPT.index(eigene[0]), format_func=_topf_label.get,
+                               key=f"ku_von_{kid}")
+            ziel = [t for t in _T_OPT if t != eigene[0]] or _T_OPT
+            nach = c2.selectbox("Nach", _T_OPT, index=_T_OPT.index(ziel[0]), format_func=_topf_label.get,
+                                key=f"ku_nach_{kid}")
+            c3, c4 = st.columns(2)
+            betrag = c3.number_input("Betrag (€)", min_value=0.0, step=0.01, format="%.2f", key=f"ku_betrag_{kid}")
+            datum = c4.date_input("Datum", value=heute.date(), format="DD.MM.YYYY", key=f"ku_datum_{kid}")
+            ok = st.form_submit_button("🔁 Umbuchen", type="primary", width="stretch")
+        if ok:
+            try:
+                zeilen = b.umbuchung(datum, _topf_konto[von], von, _topf_konto[nach], nach, betrag)
+                daten.konto_buchungen_speichern(zeilen, d["kurse"], d["zinssaetze"], konten)
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception as exc:
+                st.error(daten.fehlertext(exc))
+            else:
+                daten.nach_schreibzugriff(f"{eur(betrag)} von {_topf_label[von]} nach {_topf_label[nach]} umgebucht.")
+
 # --- SPENDEN ---------------------------------------------------------------------
 st.markdown("### Spenden 💚")
 sp = sparten.spenden_stand(u.netto, d["buchungen"], heute.year)

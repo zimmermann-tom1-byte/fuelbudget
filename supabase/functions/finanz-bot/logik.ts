@@ -245,3 +245,57 @@ export function minusWarnung(saldo: number, abbuchung: number, topfName: string)
   return rund2(saldo - abbuchung) < -0.005 ? `⚠️ Topf ${topfName} rutscht damit ins Minus.` : null;
 }
 
+
+// ---------------------------------------------------------------------------------- Claude-Assistent
+
+export const ASSISTENT_MINUTEN = 15;      // Freischaltung per PIN
+export const GESPRAECH_MINUTEN = 30;      // so lange merkt sich der Assistent das Gespraech
+export const VERLAUF_MAX = 12;            // Nachrichten (Nutzer + Assistent)
+
+/** "Claude: Wie teile ich 150 € auf?" -> "Wie teile ich 150 € auf?"; sonst null. */
+export function claudeAnsprache(text: string | null | undefined): string | null {
+  const m = /^\s*claude\s*[:,\-]\s*([\s\S]*)$/i.exec(text ?? "");
+  return m ? m[1].trim() : null;
+}
+
+export type VerlaufEintrag = { rolle: "user" | "assistant"; text: string };
+
+export function verlaufFortsetzen(alt: VerlaufEintrag[], altAm: string | null, jetzt: Date, neu: VerlaufEintrag[]): VerlaufEintrag[] {
+  const frisch = altAm && jetzt.getTime() - new Date(altAm).getTime() < GESPRAECH_MINUTEN * 60000;
+  return [...(frisch ? alt : []), ...neu].slice(-VERLAUF_MAX);
+}
+
+export function freigeschaltet(bis: string | null | undefined, jetzt: Date): boolean {
+  return !!bis && new Date(bis) > jetzt;
+}
+
+export type Aktion =
+  | { art: "umbuchung"; von_topf_id: string; nach_topf_id: string; betrag: number; datum?: string; text?: string }
+  | { art: "ausgabe" | "einnahme"; topf_id: string; kategorie: string; betrag: number; datum?: string; text?: string }
+  | { art: "abgleich"; konto_id: string; ist: number; datum?: string }
+  | { art: "tilgung"; verbindlichkeit_id: string; topf_id: string; betrag: number; datum?: string; text?: string };
+
+/** Eine Zeile je Aktion fuer die Bestaetigung (Labels kommen vom Aufrufer). */
+export function aktionText(a: Aktion, topf: (id: string) => string, konto: (id: string) => string,
+  verb: (id: string) => string): string {
+  const d = a.datum ? ` · ${datumDe(a.datum)}` : "";
+  switch (a.art) {
+    case "umbuchung": return `🔁 ${eur(a.betrag)}: ${topf(a.von_topf_id)} → ${topf(a.nach_topf_id)}${d}`;
+    case "ausgabe": return `➖ ${eur(a.betrag)} ${a.kategorie} aus ${topf(a.topf_id)}${a.text ? ` (${a.text})` : ""}${d}`;
+    case "einnahme": return `➕ ${eur(a.betrag)} ${a.kategorie} auf ${topf(a.topf_id)}${a.text ? ` (${a.text})` : ""}${d}`;
+    case "abgleich": return `🎯 ${konto(a.konto_id)} auf ${eur(a.ist)} abgleichen${d}`;
+    case "tilgung": return `💸 Tilgung ${verb(a.verbindlichkeit_id)} ${eur(a.betrag)} aus ${topf(a.topf_id)}${d}`;
+  }
+}
+
+/** Abgleich eines Saldo-Kontos: Differenz und Buchungstyp (Zinskonto + Plus = Zins). */
+export function abgleichBuchung(ist: number, gebucht: number, ertragsart: string | null): { betrag: number; typ: "zins" | "abgleich" } | null {
+  const d = rund2(ist - gebucht);
+  if (Math.abs(d) < 0.005) return null;
+  return { betrag: d, typ: ertragsart === "zins" && d > 0 ? "zins" : "abgleich" };
+}
+
+/** Telegram erlaubt 4096 Zeichen je Nachricht. */
+export function kuerzen(text: string, max = 3900): string {
+  return text.length <= max ? text : text.slice(0, max - 1) + "…";
+}
