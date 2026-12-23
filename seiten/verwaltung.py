@@ -53,69 +53,74 @@ def _text(x):
 
 
 tab_start, tab_konten, tab_toepfe, tab_zins, tab_verb, tab_verkn = st.tabs(
-    ["🚀 Start", "🏦 Konten", "🫙 Töpfe", "📈 Zinssätze", "📉 Verbindlichkeiten", "🔗 FuelBudget & Lohn"]
+    ["🚀 Startbestand", "🏦 Konten", "🫙 Töpfe", "📈 Zinssätze", "📉 Verbindlichkeiten", "🔗 FuelBudget & Lohn"]
 )
 
 # --- START: Startbestand je Topf ----------------------------------------------------
 with tab_start:
-    st.markdown("### Startbestand")
-    st.caption(
-        "Der Startbestand ist der Anker jedes Kontos: Alles davor ist darin enthalten. Nur geänderte Zeilen werden "
-        "neu gebucht. Bei Fonds-Konten werden die Anteile über den Einstandskurs (siehe Konten) berechnet."
-    )
-    aktive_t = toepfe[toepfe["aktiv"] & toepfe["konto_id"].isin(konten.loc[konten["aktiv"], "id"])]
-    if aktive_t.empty:
-        st.info("Lege zuerst ein Konto an.")
-    else:
-        bu = d["buchungen"]
-        eroeffnung = bu[bu["typ"] == "eroeffnung"]
-        vorbelegung = eroeffnung.groupby("topf_id")["betrag"].sum()
-        stichtag_default = eroeffnung["datum"].min().date() if not eroeffnung.empty else date(2026, 11, 1)
-        editor_df = pd.DataFrame({
-            "id": aktive_t["id"],
-            "Konto": aktive_t["konto_id"].map(konto_name),
-            "Topf": aktive_t["name"],
-            "Betrag (€)": aktive_t["id"].map(vorbelegung).fillna(0.0).astype(float),
-        }).sort_values(["Konto", "Topf"])
-        with st.form("startbestand_form"):
-            stichtag = st.date_input("Stichtag (für neue Einträge)", value=stichtag_default, format="DD.MM.YYYY")
-            bearbeitet = st.data_editor(
-                editor_df, hide_index=True, width="stretch", disabled=["Konto", "Topf"],
-                column_order=["Konto", "Topf", "Betrag (€)"],
-                column_config={"Betrag (€)": st.column_config.NumberColumn(format="%.2f", step=0.01)},
-                key="start_editor",
-            )
-            ok = st.form_submit_button("Startbestand speichern", type="primary", width="stretch")
-        if ok:
-            geaendert = []
-            for _, r in bearbeitet.iterrows():
-                neu = round(float(r["Betrag (€)"] or 0), 2)
-                alt = round(float(vorbelegung.get(r["id"], 0.0)), 2)
-                if neu != alt:
-                    geaendert.append((r["id"], neu))
-            if not geaendert:
-                st.info("Keine Änderung.")
-            else:
-                def _start():
-                    ids = [t for t, _ in geaendert]
-                    alte = eroeffnung[eroeffnung["topf_id"].isin(ids)]
-                    datum_je_konto = eroeffnung.groupby("konto_id")["datum"].min()
-                    if not alte.empty:
-                        daten.loeschen("buchungen", list(alte["id"]))
-                    zeilen = []
-                    for tid, betrag in geaendert:
-                        if abs(betrag) < 0.005:
-                            continue
-                        kid = topf_konto[tid]
-                        tag = datum_je_konto.get(kid)
-                        zeilen.append({"datum": str((tag.date() if tag is not None else stichtag)), "konto_id": kid,
-                                       "topf_id": tid, "betrag": betrag, "typ": "eroeffnung",
-                                       "beschreibung": "Startbestand"})
-                    if zeilen:
-                        daten.konto_buchungen_speichern(zeilen, d["kurse"], d["zinssaetze"], konten)
-                _schreiben(_start, f"Startbestand für {len(geaendert)} Topf/Töpfe gespeichert.")
+    st.warning("**Das sind nicht deine aktuellen Stände**, sondern die Anfangsstände, ab denen das Tool rechnet. "
+               "Eine Änderung hier verschiebt alle späteren Stände. Aktuelle Stände: **Übersicht › Konten**.",
+               icon="⚠️")
+    st.page_link("seiten/vermoegen.py", label="Zur Übersicht mit den aktuellen Ständen", icon="🏛️")
+    if st.toggle("Startbestände anzeigen und bearbeiten (nur bei der Einrichtung)", key="startbestand_offen"):
+        st.markdown("### Startbestand")
+        st.caption(
+            "Der Startbestand ist der Anker jedes Kontos: Alles davor ist darin enthalten. Nur geänderte Zeilen werden "
+            "neu gebucht. Bei Fonds-Konten werden die Anteile über den Einstandskurs (siehe Konten) berechnet."
+        )
+        aktive_t = toepfe[toepfe["aktiv"] & toepfe["konto_id"].isin(konten.loc[konten["aktiv"], "id"])]
+        if aktive_t.empty:
+            st.info("Lege zuerst ein Konto an.")
+        else:
+            bu = d["buchungen"]
+            eroeffnung = bu[bu["typ"] == "eroeffnung"]
+            vorbelegung = eroeffnung.groupby("topf_id")["betrag"].sum()
+            stichtag_default = eroeffnung["datum"].min().date() if not eroeffnung.empty else date(2026, 11, 1)
+            editor_df = pd.DataFrame({
+                "id": aktive_t["id"],
+                "Konto": aktive_t["konto_id"].map(konto_name),
+                "Topf": aktive_t["name"],
+                "Betrag (€)": aktive_t["id"].map(vorbelegung).fillna(0.0).astype(float),
+            }).sort_values(["Konto", "Topf"])
+            with st.form("startbestand_form"):
+                stichtag = st.date_input("Stichtag (für neue Einträge)", value=stichtag_default, format="DD.MM.YYYY")
+                bearbeitet = st.data_editor(
+                    editor_df, hide_index=True, width="stretch", disabled=["Konto", "Topf"],
+                    column_order=["Konto", "Topf", "Betrag (€)"],
+                    column_config={"Betrag (€)": st.column_config.NumberColumn(format="%.2f", step=0.01)},
+                    key="start_editor",
+                )
+                ok = st.form_submit_button("Startbestand speichern", type="primary", width="stretch")
+            if ok:
+                geaendert = []
+                for _, r in bearbeitet.iterrows():
+                    neu = round(float(r["Betrag (€)"] or 0), 2)
+                    alt = round(float(vorbelegung.get(r["id"], 0.0)), 2)
+                    if neu != alt:
+                        geaendert.append((r["id"], neu))
+                if not geaendert:
+                    st.info("Keine Änderung.")
+                else:
+                    def _start():
+                        ids = [t for t, _ in geaendert]
+                        alte = eroeffnung[eroeffnung["topf_id"].isin(ids)]
+                        datum_je_konto = eroeffnung.groupby("konto_id")["datum"].min()
+                        if not alte.empty:
+                            daten.loeschen("buchungen", list(alte["id"]))
+                        zeilen = []
+                        for tid, betrag in geaendert:
+                            if abs(betrag) < 0.005:
+                                continue
+                            kid = topf_konto[tid]
+                            tag = datum_je_konto.get(kid)
+                            zeilen.append({"datum": str((tag.date() if tag is not None else stichtag)), "konto_id": kid,
+                                           "topf_id": tid, "betrag": betrag, "typ": "eroeffnung",
+                                           "beschreibung": "Startbestand"})
+                        if zeilen:
+                            daten.konto_buchungen_speichern(zeilen, d["kurse"], d["zinssaetze"], konten)
+                    _schreiben(_start, f"Startbestand für {len(geaendert)} Topf/Töpfe gespeichert.")
 
-# --- KONTEN ------------------------------------------------------------------------
+    # --- KONTEN ------------------------------------------------------------------------
 with tab_konten:
     opt = [None] + list(konten["id"])
     namen = dict(zip(konten["id"], konten["name"] + konten["aktiv"].map({True: "", False: " (inaktiv)"})))

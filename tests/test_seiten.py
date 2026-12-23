@@ -413,6 +413,7 @@ def test_loeschen_mit_auswahl(umgebung):
 def test_startbestand_je_topf(umgebung, monkeypatch):
     beispieldaten(umgebung.db)
     st = umgebung.st
+    st.WERTE["startbestand_offen"] = True
     st.SUBMIT.add("startbestand_form")
     original = st.data_editor
 
@@ -852,3 +853,24 @@ def test_spende_wird_in_der_holding_gebucht(umgebung):
     assert (z["betrag"], z["kategorie"], z["typ"], z["topf_id"]) == (-100, "Spenden", "ausgabe", "t_lohn")
     assert ausfuehren("vermoegen.py") == "fertig"
     assert _text_im_log(st, "Spenden")
+
+
+def test_uebersicht_konten_mit_toepfen_und_umbuchen(umgebung):
+    beispieldaten(umgebung.db)
+    st = umgebung.st
+    konto = umgebung.db["fin_konten"][0]["id"]
+    st.SUBMIT.add(f"konto_umbuchen_{konto}")
+    st.WERTE[f"ku_betrag_{konto}"] = 12.5
+    assert ausfuehren("vermoegen.py") == "Rerun"
+    zeilen = _letzter_insert(umgebung.db, "fin_buchungen")
+    assert sorted(z["betrag"] for z in zeilen) == [-12.5, 12.5] and len({z["gruppe"] for z in zeilen}) == 1
+    assert _text_im_log(st, "| Topf | Stand |")
+
+
+def test_startbestand_standardmaessig_eingeklappt(umgebung):
+    beispieldaten(umgebung.db)
+    st = umgebung.st
+    assert ausfuehren("verwaltung.py") == "fertig"
+    assert _text_im_log(st, "nicht deine aktuellen Stände")
+    assert not _text_im_log(st, "### Startbestand")
+

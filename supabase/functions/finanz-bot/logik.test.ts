@@ -124,3 +124,27 @@ test("PIN: Format, Sperre nach drei Fehlversuchen, Minus-Warnung ohne Betrag", (
   assert.equal(L.minusWarnung(80, 75.37, "Kraftstoff"), null);
   assert.ok(!/\d/.test(L.minusWarnung(1, 2, "X")!));
 });
+
+test("Claude-Ansprache, Verlauf, Freischaltung", () => {
+  assert.equal(L.claudeAnsprache("Claude: Wie teile ich 150 € auf?"), "Wie teile ich 150 € auf?");
+  assert.equal(L.claudeAnsprache("claude, gleich alle Konten ab"), "gleich alle Konten ab");
+  assert.equal(L.claudeAnsprache("Rewe 12,40"), null);
+  assert.equal(L.claudeAnsprache("Claudes Geschenk 20 €"), null);
+  const jetzt = new Date("2026-12-23T17:00:00Z");
+  const alt = [{ rolle: "user" as const, text: "a" }, { rolle: "assistant" as const, text: "b" }];
+  assert.equal(L.verlaufFortsetzen(alt, "2026-12-23T16:50:00Z", jetzt, [{ rolle: "user", text: "c" }]).length, 3);
+  assert.equal(L.verlaufFortsetzen(alt, "2026-12-23T15:00:00Z", jetzt, [{ rolle: "user", text: "c" }]).length, 1);
+  assert.ok(L.freigeschaltet("2026-12-23T17:10:00Z", jetzt));
+  assert.ok(!L.freigeschaltet("2026-12-23T16:59:00Z", jetzt));
+  assert.ok(!L.freigeschaltet(null, jetzt));
+});
+
+test("Abgleich-Buchung und Aktionstexte", () => {
+  assert.deepEqual(L.abgleichBuchung(528.79, 507.67, "zins"), { betrag: 21.12, typ: "zins" });
+  assert.deepEqual(L.abgleichBuchung(500, 507.67, "zins"), { betrag: -7.67, typ: "abgleich" });
+  assert.equal(L.abgleichBuchung(10, 10.001, "keine"), null);
+  const t = L.aktionText({ art: "umbuchung", von_topf_id: "a", nach_topf_id: "b", betrag: 50, datum: "2026-12-23" },
+    (id) => id.toUpperCase(), (id) => id, (id) => id);
+  assert.equal(t, "🔁 50,00 €: A → B · 23.12.2026");
+  assert.equal(L.kuerzen("x".repeat(5000)).length, 3900);
+});

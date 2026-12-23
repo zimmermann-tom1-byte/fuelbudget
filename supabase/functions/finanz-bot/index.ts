@@ -4,12 +4,14 @@
 // der Bot bucht. Fehlt Kategorie oder Topf, fragt er per Knopf nach und merkt sich die Antwort.
 // "PayPal später zahlen 100 € bezahlt" tilgt anteilig (fragt nach dem Topf), "Neue Verbindlichkeit X 50 €"
 // legt eine an, "Wie viel ist im Topf Kraftstoff?" nennt den Stand – aber nur gegen die PIN.
+// "Claude: …" (oder alles, was über einfaches Buchen hinausgeht) beantwortet der Claude-Assistent
+// (assistent.ts): nach PIN 15 Minuten freigeschaltet, liest Stände, schlägt vor, gebucht wird erst per ✅.
 //
 // Rechte: Ein-/Ausgaben/Tankungen/Tilgungen eintragen, Verbindlichkeiten anlegen, eigene Bot-Buchungen
 // korrigieren oder rueckgaengig machen. Topf-Staende liest er nur, um vor einem Minus zu warnen (ohne
-// Betrag) und – nach korrekter PIN, fuer jede Abfrage neu – um sie dir zu nennen. Die KI selbst sieht
-// nie Betraege von Toepfen. Telegram nur fuer die gekoppelte Chat-ID, das Tool nur mit gueltiger
-// Anmeldung inkl. zweitem Faktor.
+// Betrag) und – nach korrekter PIN, fuer jede Abfrage neu – um sie dir zu nennen. Die Buchungs-KI sieht
+// keine Betraege; nur der per PIN freigeschaltete Claude-Assistent liest Staende. Telegram nur fuer die
+// gekoppelte Chat-ID, das Tool nur mit gueltiger Anmeldung inkl. zweitem Faktor.
 //
 // Secrets (Supabase > Edge Functions > Secrets): ANTHROPIC_API_KEY, TELEGRAM_BOT_TOKEN.
 
@@ -17,6 +19,9 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 import { encodeBase64 } from "jsr:@std/encoding@1/base64";
 import * as L from "./logik.ts";
 import { claude } from "./ki.ts";
+import { assistent, vorschlagAusfuehren, vorschlagRueckgaengig } from "./assistent.ts";
+
+declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const db = createClient(SUPABASE_URL, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
@@ -62,6 +67,7 @@ type Kontext = {
   standardKonto: string | null;
   letzte: Record<string, unknown>[];
   verbindlichkeiten: L.Verbindlichkeit[];
+  gespraechAktiv: boolean;
 };
 
 async function kontextLaden(uid: string): Promise<Kontext> {
@@ -71,7 +77,7 @@ async function kontextLaden(uid: string): Promise<Kontext> {
     db.from("fin_haendler_regeln").select("haendler,kategorie,topf_id,art").eq("user_id", uid),
     db.from("fin_fixkosten").select("topf_id").eq("user_id", uid).eq("aktiv", true),
     db.from("fin_einstellungen").select("tank_konto_id").eq("user_id", uid).maybeSingle(),
-    db.from("fin_bot").select("letzte").eq("user_id", uid).maybeSingle(),
+    db.from("fin_bot").select("letzte,verlauf_am,assistent_bis").eq("user_id", uid).maybeSingle(),
     db.from("fin_verbindlichkeiten").select("id,name,betrag_gesamt,erledigt").eq("user_id", uid),
     db.from("fin_buchungen").select("verbindlichkeit_id,betrag").eq("user_id", uid).not("verbindlichkeit_id", "is", null),
   ]);
@@ -88,6 +94,8 @@ async function kontextLaden(uid: string): Promise<Kontext> {
     letzte: (bot.data?.letzte ?? []) as Record<string, unknown>[],
     verbindlichkeiten: (v.data ?? []).map((x: { id: string; name: string; betrag_gesamt: number; erledigt: boolean }) =>
       ({ ...x, betrag_gesamt: Number(x.betrag_gesamt), getilgt: L.rund2(getilgt.get(x.id) ?? 0) })),
+    gespraechAktiv: L.freigeschaltet(bot.data?.assistent_bis, new Date()) && !!bot.data?.verlauf_am &&
+      Date.now() - new Date(bot.data.verlauf_am).getTime() < 10 * 60000,
   };
 }
 
@@ -149,6 +157,7 @@ const WERKZEUG_TEXT = {
       },
       rueckgaengig: { type: "boolean", description: "Nutzer will die letzte Buchung löschen" },
       topf_abfrage: { type: ["string", "null"], description: "Name des Topfs, wenn der Nutzer nach dessen Stand fragt ('Wie viel ist im Kraftstoff-Topf?')" },
+      fuer_assistent: { type: "boolean", description: "true, wenn die Nachricht über einfaches Buchen hinausgeht: Fragen, Beratung, Aufteilen von Geld, Umbuchungen/Übertragungen zwischen eigenen Töpfen oder Konten, Abgleich mehrerer Kontostände, Auswertungen" },
       antwort: { type: ["string", "null"], description: "Kurze Antwort, wenn die Nachricht keine Buchung ist" },
     },
     required: ["eintraege", "rueckgaengig"],
@@ -167,7 +176,9 @@ Tanken (Tankstelle, Liter, km) ist art "tankung". Geld bekommen ist art "einnahm
 Eine Verbindlichkeit (ganz oder teilweise) abbezahlen ist art "tilgung" (haendler = Name der Verbindlichkeit, z. B. "PayPal später zahlen 100 € bezahlt").
 Nur wenn ausdrücklich eine NEUE Verbindlichkeit/Schuld angelegt werden soll: art "schuld" (haendler = Name, betrag = Gesamtbetrag).
 Offene Verbindlichkeiten (nur Namen): ${ctx.verbindlichkeiten.filter((v) => L.offen(v) > 0).map((v) => v.name).join(", ") || "keine"}.
-Fragt der Nutzer nach dem Stand eines Topfs, setze topf_abfrage (keine Einträge); die PIN-Abfrage erledigt der Bot.
+Fragt der Nutzer nach dem Stand eines EINZELNEN Topfs, setze topf_abfrage (keine Einträge); die PIN-Abfrage erledigt der Bot.
+Übertragungen/Umbuchungen zwischen eigenen Töpfen oder Konten sind KEINE Ausgaben: dann fuer_assistent = true und keine Einträge.
+Alles, was über einfaches Buchen von Ausgaben, Einnahmen, Tankungen und Tilgungen hinausgeht (Fragen, Beratung, Aufteilen, Abgleich, Auswertung): fuer_assistent = true, keine Einträge.${ctx.gespraechAktiv ? "\nGerade läuft ein Gespräch mit dem Assistenten: Rückfragen, Antworten oder Folgewünsche dazu („ja“, „mach 50 statt 30“, „und Freizeit?“) ebenfalls fuer_assistent = true." : ""}
 ${L.KATEGORIE_REGELN}
 Gelernte Zuordnungen des Nutzers (haben Vorrang): ${regeln || "noch keine"}.
 Töpfe (Name und Sparte): ${toepfe}.
@@ -362,7 +373,7 @@ async function pinStatus(uid: string) {
 async function offenePinAbfrage(uid: string) {
   const { data } = await db.from("fin_bot_offen").select("id,eintrag").eq("user_id", uid);
   return (data ?? []).find((o: { eintrag: Record<string, unknown> }) => o.eintrag?._pin) as
-    { id: string; eintrag: { _pin: true; topf_id: string } } | undefined;
+    { id: string; eintrag: { _pin: true; topf_id?: string; agent_text?: string } } | undefined;
 }
 
 const uhrzeit = (iso: string) =>
@@ -382,30 +393,48 @@ async function topfAbfragen(ctx: Kontext, name: string): Promise<L.Antwort> {
   return { text: `🔐 Bitte PIN eingeben für den Stand von ${topfLabel(ctx, topf)}.` };
 }
 
-async function pinPruefen(uid: string, pin: string, offen: { id: string; eintrag: { topf_id: string } }): Promise<L.Antwort> {
+async function assistentStarten(uid: string, text: string): Promise<L.Antwort[]> {
+  const { data: b } = await db.from("fin_bot").select("assistent_bis,pin_hash,pin_gesperrt_bis").eq("user_id", uid).maybeSingle();
+  if (L.freigeschaltet(b?.assistent_bis, new Date())) return await assistent(db, uid, text);
+  if (!b?.pin_hash) return [{ text: "🔐 Das übernimmt Claude – dafür im Tool unter 💬 Chat zuerst eine PIN festlegen." }];
+  if (b.pin_gesperrt_bis && new Date(b.pin_gesperrt_bis) > new Date()) {
+    return [{ text: `🔒 Zu viele falsche PINs – gesperrt bis ${uhrzeit(b.pin_gesperrt_bis)} Uhr.` }];
+  }
+  await db.from("fin_bot_offen").delete().eq("user_id", uid).filter("eintrag->>_pin", "eq", "true");
+  await db.from("fin_bot_offen").insert({ user_id: uid, eintrag: { _pin: true, agent_text: text } });
+  return [{ text: `🤖 Das übernimmt Claude. 🔐 Bitte PIN eingeben – schaltet ihn für ${L.ASSISTENT_MINUTEN} Minuten frei.` }];
+}
+
+async function pinPruefen(uid: string, pin: string,
+  offen: { id: string; eintrag: { topf_id?: string; agent_text?: string } }): Promise<L.Antwort[]> {
   const { data: b } = await db.from("fin_bot").select("pin_hash,pin_salt,pin_fehler,pin_gesperrt_bis").eq("user_id", uid).maybeSingle();
-  if (!b?.pin_hash) return { text: "🔐 Es ist keine PIN festgelegt." };
+  if (!b?.pin_hash) return [{ text: "🔐 Es ist keine PIN festgelegt." }];
   if (b.pin_gesperrt_bis && new Date(b.pin_gesperrt_bis) > new Date()) {
     await db.from("fin_bot_offen").delete().eq("id", offen.id);
-    return { text: `🔒 Gesperrt bis ${uhrzeit(b.pin_gesperrt_bis)} Uhr.` };
+    return [{ text: `🔒 Gesperrt bis ${uhrzeit(b.pin_gesperrt_bis)} Uhr.` }];
   }
   if (await pinHash(pin.trim(), b.pin_salt) !== b.pin_hash) {
     const f = L.pinFehlversuch(Number(b.pin_fehler ?? 0), new Date());
     await db.from("fin_bot").update({ pin_fehler: f.fehler, pin_gesperrt_bis: f.gesperrt_bis }).eq("user_id", uid);
     if (f.gesperrt_bis) {
       await db.from("fin_bot_offen").delete().eq("id", offen.id);
-      return { text: `❌ Falsche PIN. Abfragen sind jetzt ${L.PIN_SPERRE_MIN} Minuten gesperrt.` };
+      return [{ text: `❌ Falsche PIN. Abfragen sind jetzt ${L.PIN_SPERRE_MIN} Minuten gesperrt.` }];
     }
-    return { text: `❌ Falsche PIN – noch ${L.PIN_MAX_FEHLER - f.fehler} Versuch(e).` };
+    return [{ text: `❌ Falsche PIN – noch ${L.PIN_MAX_FEHLER - f.fehler} Versuch(e).` }];
   }
   await db.from("fin_bot").update({ pin_fehler: 0, pin_gesperrt_bis: null }).eq("user_id", uid);
   await db.from("fin_bot_offen").delete().eq("id", offen.id);
+  if (offen.eintrag.agent_text) {
+    const bis = new Date(Date.now() + L.ASSISTENT_MINUTEN * 60000).toISOString();
+    await db.from("fin_bot").update({ assistent_bis: bis }).eq("user_id", uid);
+    return [{ text: `🔓 Claude ist bis ${uhrzeit(bis)} Uhr freigeschaltet.` }, ...await assistent(db, uid, offen.eintrag.agent_text)];
+  }
   const ctx = await kontextLaden(uid);
   const topf = ctx.toepfe.find((t) => t.id === offen.eintrag.topf_id);
-  if (!topf) return { text: "Den Topf gibt es nicht mehr." };
+  if (!topf) return [{ text: "Den Topf gibt es nicht mehr." }];
   const saldo = await topfSaldo(ctx, topf.id);
   const fonds = fondsKonten(ctx).has(topf.konto_id) ? " (Buchwert, ohne aktuellen Kurs)" : "";
-  return { text: `💰 ${topfLabel(ctx, topf)}: ${L.eur(saldo)}${fonds}` };
+  return [{ text: `💰 ${topfLabel(ctx, topf)}: ${L.eur(saldo)}${fonds}` }];
 }
 
 // ---------------------------------------------------------------------------------- Rueckfragen
@@ -468,6 +497,8 @@ async function rueckgaengig(ctx: Kontext, aktion: Record<string, unknown> | unde
   if (!aktion) return { text: "Es gibt keine Bot-Buchung, die ich rückgängig machen könnte." };
   if (aktion.typ === "tank") {
     await db.from("transactions").delete().eq("id", aktion.id as string).eq("user_id", ctx.uid);
+  } else if (aktion.typ === "vorschlag") {
+    await vorschlagRueckgaengig(db, ctx.uid, aktion as Parameters<typeof vorschlagRueckgaengig>[2]);
   } else if (aktion.typ === "schuld") {
     const { count } = await db.from("fin_buchungen").select("id", { count: "exact", head: true })
       .eq("user_id", ctx.uid).eq("verbindlichkeit_id", aktion.id as string);
@@ -558,11 +589,13 @@ async function nachricht(uid: string, text: string | null, bild?: { daten: Uint8
   // PIN-Antwort auf eine offene Topf-Abfrage (geht nie an die KI)
   const pinOffen = await offenePinAbfrage(uid);
   if (pinOffen && !bild) {
-    if (L.istPin(text)) return [await pinPruefen(uid, text!, pinOffen)];
+    if (L.istPin(text)) return await pinPruefen(uid, text!, pinOffen);
     await db.from("fin_bot_offen").delete().eq("id", pinOffen.id); // andere Nachricht: Abfrage verfaellt
   } else if (!bild && L.istPin(text)) {
     return [{ text: "Für welchen Topf? Frag z. B. „Wie viel ist im Topf Kraftstoff?“ – dann frage ich nach der PIN." }];
   }
+  const frage = bild ? null : L.claudeAnsprache(text);
+  if (frage !== null) return await assistentStarten(uid, frage || "Hallo");
   const ctx = await kontextLaden(uid);
   const antworten: L.Antwort[] = [];
   let eintraege: L.Eintrag[] = [];
@@ -607,6 +640,7 @@ async function nachricht(uid: string, text: string | null, bild?: { daten: Uint8
     }
   } else if (text) {
     const r = await verstehen(text, ctx);
+    if (r.fuer_assistent && !r.rueckgaengig) return await assistentStarten(uid, text);
     if (r.rueckgaengig) antworten.push(await rueckgaengig(ctx, ctx.letzte[0]));
     if (r.korrektur && (r.korrektur.kategorie || r.korrektur.topf)) antworten.push(await korrigieren(ctx, r.korrektur));
     eintraege = r.eintraege ?? [];
@@ -629,12 +663,24 @@ async function knopf(uid: string, data: string): Promise<L.Antwort[]> {
   const [art, id, idx] = data.split("|");
   const ctx = await kontextLaden(uid);
   if (art === "u") return [await rueckgaengig(ctx, ctx.letzte.find((a) => a.gruppe === id) ?? undefined)];
-  if (art === "x" || art === "s") return [await rueckgaengig(ctx, ctx.letzte.find((a) => a.id === id) ?? undefined)];
+  if (art === "x" || art === "s" || art === "y") return [await rueckgaengig(ctx, ctx.letzte.find((a) => a.id === id) ?? undefined)];
   const { data: offen } = await db.from("fin_bot_offen").select("id,eintrag").eq("id", id).eq("user_id", uid).maybeSingle();
   if (!offen) return [{ text: "Diese Rückfrage ist schon erledigt." }];
   if (art === "a") {
     await db.from("fin_bot_offen").delete().eq("id", id).eq("user_id", uid);
     return [{ text: "✖ Verworfen." }];
+  }
+  if (art === "p" && offen.eintrag?._vorschlag) {
+    await db.from("fin_bot_offen").delete().eq("id", id).eq("user_id", uid);
+    try {
+      const r = await vorschlagAusfuehren(db, uid, offen.eintrag._vorschlag);
+      const aid = crypto.randomUUID();
+      const text = (offen.eintrag._text as string[]).join("\n");
+      await letzteMerken(ctx, { typ: "vorschlag", id: aid, text: `Vorschlag von Claude:\n${text}`, ...r });
+      return [{ text: L.kuerzen(`✅ Gebucht:\n${text}`), knoepfe: [[{ text: "↩️ Rückgängig", data: `y|${aid}` }]] }];
+    } catch (err) {
+      return [{ text: `⚠️ Nicht gebucht: ${fehlertext(err)}` }];
+    }
   }
   const e = offen.eintrag as L.Eintrag & { _optionen: string[] };
   const wahl = e._optionen[Number(idx)];
@@ -777,12 +823,19 @@ Deno.serve(async (req) => {
   const secret = req.headers.get("x-telegram-bot-api-secret-token");
   if (secret !== null) {
     if (!TG_TOKEN || secret !== await webhookSecret()) return new Response("forbidden", { status: 403 });
-    try {
-      await telegramUpdate(await req.json());
-    } catch (err) {
-      console.error("Telegram-Update fehlgeschlagen", err);
-    }
-    return new Response("ok"); // immer 200, sonst wiederholt Telegram das Update endlos
+    const update = await req.json().catch(() => null);
+    if (!update) return new Response("ok");
+    const arbeit = (async () => {
+      try {
+        await telegramUpdate(update);
+      } catch (err) {
+        console.error("Telegram-Update fehlgeschlagen", err);
+      }
+    })();
+    // Claude kann etwas dauern: sofort 200 an Telegram (sonst wiederholt es das Update), Arbeit im Hintergrund
+    if (typeof EdgeRuntime !== "undefined") EdgeRuntime.waitUntil(arbeit);
+    else await arbeit;
+    return new Response("ok");
   }
 
   // Chat im Tool
