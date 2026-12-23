@@ -312,13 +312,25 @@ async function tilgen(ctx: Kontext, e: L.Eintrag): Promise<L.Antwort> {
   if (e.betrag > rest + 0.005) {
     return { text: `⚠️ ${L.eur(e.betrag)} ist mehr, als bei „${v.name}“ noch offen ist (${L.eur(rest)}). Nicht gebucht.` };
   }
-  const warnung = await minusHinweis(ctx, topf, e.betrag);
+  // Kleidung/Bildung/Geschenke haben kein eigenes Geld: wie bei Ausgaben aus dem Sparbuch finanzieren
+  const sb = sparbuch(ctx);
+  const finanziert = L.SPARBUCH_SPARTEN.has(topf.sparte ?? "") && !ctx.budgets.has(topf.id) && !!sb && sb.id !== topf.id;
+  const warnung = await minusHinweis(ctx, finanziert ? sb! : topf, e.betrag);
   const gruppe = crypto.randomUUID();
-  const { error } = await db.from("fin_buchungen").insert({
-    user_id: ctx.uid, datum: e.datum, konto_id: topf.konto_id, topf_id: topf.id, betrag: -e.betrag, typ: "ausgabe",
-    kategorie: "Verbindlichkeiten", verbindlichkeit_id: v.id, gruppe,
+  const zeilen: Record<string, unknown>[] = [];
+  if (finanziert) {
+    const txt = `Finanzierung ${topf.name}: Tilgung ${v.name}`;
+    zeilen.push(
+      { konto_id: sb!.konto_id, topf_id: sb!.id, betrag: -e.betrag, typ: "umbuchung", beschreibung: txt },
+      { konto_id: topf.konto_id, topf_id: topf.id, betrag: e.betrag, typ: "umbuchung", beschreibung: txt },
+    );
+  }
+  zeilen.push({
+    konto_id: topf.konto_id, topf_id: topf.id, betrag: -e.betrag, typ: "ausgabe",
+    kategorie: "Verbindlichkeiten", verbindlichkeit_id: v.id,
     beschreibung: [`Tilgung ${v.name}`, e.notiz].filter(Boolean).join(" · ") + " (Bot)",
   });
+  const { error } = await db.from("fin_buchungen").insert(zeilen.map((z) => ({ ...z, user_id: ctx.uid, datum: e.datum, gruppe })));
   if (error) throw error;
   const neuRest = L.rund2(rest - e.betrag);
   v.getilgt = L.rund2(v.getilgt + e.betrag);
@@ -328,7 +340,7 @@ async function tilgen(ctx: Kontext, e: L.Eintrag): Promise<L.Antwort> {
   await letzteMerken(ctx, { typ: "buchung", gruppe, text, art: "ausgabe", haendler: v.name, kategorie: "Verbindlichkeiten",
     topf_id: topf.id, datum: e.datum, verbindlichkeit_erledigt: erledigt ? v.id : null });
   return {
-    text: `✅ ${text}\n${erledigt ? "🎉 Damit vollständig getilgt." : `Rest: ${L.eur(neuRest)}`}${warnung ? "\n" + warnung : ""}`,
+    text: `✅ ${text}${finanziert ? "\n💳 aus dem Sparbuch finanziert" : ""}\n${erledigt ? "🎉 Damit vollständig getilgt." : `Rest: ${L.eur(neuRest)}`}${warnung ? "\n" + warnung : ""}`,
     knoepfe: [[{ text: "↩️ Rückgängig", data: `u|${gruppe}` }]],
   };
 }
