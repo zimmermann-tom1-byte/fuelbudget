@@ -765,8 +765,9 @@ async function telegramUpdate(u: Record<string, any>) {
       antworten = await nachricht(bot.user_id, text || null,
         { daten: await telegramDatei(u.message.document.file_id), mime: u.message.document.mime_type });
     } else if (text && L.istPin(text)) {
-      // PIN nicht im Chatverlauf stehen lassen
+      // PIN nicht im Chatverlauf stehen lassen; "schreibt …" zeigen, weil Claude danach etwas braucht
       await tg("deleteMessage", { chat_id: chatId, message_id: u.message.message_id });
+      await tg("sendChatAction", { chat_id: chatId, action: "typing" });
       antworten = await nachricht(bot.user_id, text);
     } else if (text) {
       await tg("sendChatAction", { chat_id: chatId, action: "typing" });
