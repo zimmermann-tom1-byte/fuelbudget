@@ -174,11 +174,14 @@ export async function assistent(db: Db, uid: string, text: string): Promise<L.An
   messages.push({ role: "user", content: text });
   const vorschlag: { aktionen: L.Aktion[] | null } = { aktionen: null };
   let antwort = "";
-  for (let runde = 0; runde < 8; runde++) {
+  let letzterFehler: string | null = null;
+  let fertig = false;
+  for (let runde = 0; runde < 10; runde++) {
     const r = await claudeDialog(system(), messages, WERKZEUGE);
     messages.push({ role: "assistant", content: r.content });
-    antwort = r.content.filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
-    if (r.stop_reason !== "tool_use") break;
+    const text = r.content.filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
+    if (text) antwort = text;
+    if (r.stop_reason !== "tool_use") { fertig = true; break; }
     const ergebnisse = [];
     for (const b of r.content.filter((x) => x.type === "tool_use")) {
       let inhalt: string;
@@ -187,11 +190,38 @@ export async function assistent(db: Db, uid: string, text: string): Promise<L.An
       } catch (err) {
         inhalt = `Fehler: ${(err as Error).message}`;
       }
+      if (/^(Fehler|Vorschlag ungültig)/.test(inhalt)) {
+        letzterFehler = inhalt;
+        console.warn("Assistent-Werkzeug", b.name, inhalt.slice(0, 200));
+      }
       ergebnisse.push({ type: "tool_result", tool_use_id: b.id, content: inhalt });
     }
     messages.push({ role: "user", content: ergebnisse });
   }
-  antwort ||= vorschlag.aktionen ? "Hier mein Vorschlag:" : "Dazu habe ich gerade keine Antwort.";
+  if (!antwort) {
+    // Kein Text (Runden aufgebraucht oder stilles Ende): einmal ohne Werkzeuge um eine Antwort bitten
+    console.warn("Assistent ohne Text", { fertig, letzterFehler });
+    try {
+      const bitte = { type: "text", text:
+        "Bitte antworte jetzt kurz in Textform: was du verstanden hast, was du vorschlägst oder welche Angabe dir fehlt." };
+      const letzte = messages[messages.length - 1];
+      if (letzte.role === "assistant" && !(letzte.content ?? []).length) messages.pop();
+      const ende = messages[messages.length - 1];
+      if (ende.role === "user") {
+        if (typeof ende.content === "string") ende.content = [{ type: "text", text: ende.content }];
+        ende.content.push(bitte);
+      } else {
+        messages.push({ role: "user", content: [bitte] });
+      }
+      const r = await claudeDialog(system(), messages, WERKZEUGE, true);
+      antwort = r.content.filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
+    } catch (err) {
+      console.error("Assistent-Abschluss", (err as Error).message);
+    }
+  }
+  antwort ||= vorschlag.aktionen ? "Hier mein Vorschlag:"
+    : letzterFehler ? `Ich konnte keinen gültigen Vorschlag bauen (${letzterFehler.slice(0, 200)}). Formulier es bitte etwas anders.`
+    : "Dazu habe ich gerade keine Antwort – formulier es bitte etwas anders.";
 
   await db.from("fin_bot").update({
     verlauf: L.verlaufFortsetzen(vorher, jetzt.toISOString(), jetzt,
